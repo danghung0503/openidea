@@ -109,14 +109,28 @@ export function navigationWord(view: EditorView, offset: number): { from: number
     const value = pomElementValueAt(view, offset);
     if (value) return value;
   }
-  if (!isConfigurationDocument(view)) return view.state.wordAt(offset);
   const line = view.state.doc.lineAt(offset);
+  if (!isConfigurationDocument(view)) {
+    // A Spring placeholder in code (`@Value("${t24.api-key:x}")`) names one configuration key:
+    // underline all of it, as the server resolves the whole key wherever the caret is in it.
+    return placeholderKeyAt(line.text, offset - line.from, line.from) ?? view.state.wordAt(offset);
+  }
   const nameChar = /[\p{L}\p{N}_.$-]/u;
   let from = offset - line.from;
   let to = from;
   while (from > 0 && nameChar.test(line.text[from - 1]!)) from--;
   while (to < line.text.length && nameChar.test(line.text[to]!)) to++;
   return from < to ? { from: line.from + from, to: line.from + to } : null;
+}
+
+/** The key of the `${key}` / `${key:default}` placeholder around column `col`, if any. */
+export function placeholderKeyAt(text: string, col: number, base = 0): { from: number; to: number } | null {
+  for (const m of text.matchAll(/\$\{([^:}"'$\s]+)/g)) {
+    const from = m.index + 2;
+    const to = from + m[1]!.length;
+    if (col >= from && col <= to) return { from: base + from, to: base + to };
+  }
+  return null;
 }
 
 /** Indexing/refresh can be progress from this very lookup, and file changes the
