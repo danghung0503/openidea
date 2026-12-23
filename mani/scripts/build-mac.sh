@@ -3,6 +3,8 @@
 #   OpenIDEA_<ver>_x64-mani-setup.exe, java-analyzer-mani.exe, prefetch.exe
 # Needs: brew install llvm lld makensis; cargo-xwin (its use accepts Microsoft's Build Tools licence);
 #        rustup target add x86_64-pc-windows-msvc; pnpm 11; Node 22.
+# Keep target/ and mani/.work/ between runs: only changed crates are compiled again.
+# --fast: 16 codegen units and no LTO, for trying a change; bigger and slower exe, so it can't be published.
 # --publish also uploads them to the GitHub release mani-<ver>-<build>; its tag starts the bundle workflow.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd); root=$(dirname "$here")
@@ -11,6 +13,12 @@ repo=danghung0503/openidea
 target=x86_64-pc-windows-msvc
 dist=$here/dist; work=$here/.work
 export PATH=/opt/homebrew/opt/llvm/bin:$PATH XWIN_ARCH=x86_64 AWS_LC_SYS_PREBUILT_NASM=1
+# makensis dies with std::bad_alloc on macOS under the C locale
+export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+fast=; publish=
+for a in "$@"; do case $a in --fast) fast=1 ;; --publish) publish=1 ;; *) echo "unknown option: $a" >&2; exit 1 ;; esac; done
+[[ -z $fast || -z $publish ]] || { echo "--fast builds are for testing, not for --publish" >&2; exit 1; }
+[[ -z $fast ]] || export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_LTO=off
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo CARGO_PROFILE_RELEASE_DEBUG=0
 for c in clang-cl lld-link makensis cargo-xwin pnpm; do command -v $c >/dev/null || { echo "missing: $c" >&2; exit 1; }; done
 [[ $(pnpm -v) == 11.* ]] || { echo "pnpm 11 required (found $(pnpm -v))" >&2; exit 1; }
@@ -38,7 +46,7 @@ cargo xwin build --release --locked --target $target -p ide-tools --example pref
 cp target/$target/release/examples/prefetch.exe "$dist/"
 (cd "$dist" && shasum -a 256 *.exe > SHA256SUMS && ls -la)
 
-if [[ ${1:-} == --publish ]]; then
+if [[ -n $publish ]]; then
   # never a v* tag: that would start upstream's release workflow in the fork
   tag=mani-${OPENIDEA_TAG#v}-$MANI_BUILD
   gh release create "$tag" -R $repo --target mani --title "OpenIDEA ${OPENIDEA_TAG#v} (mani $MANI_BUILD)" \

@@ -1,6 +1,6 @@
 id = "mani.material-oceanic"
 name = "Material Oceanic"
-version = "0.1.0"
+version = "0.1.1"
 description = "Material Oceanic: IntelliJ Material Theme UI's Oceanic look (blue-grey surfaces, teal accent, Material syntax colours)"
 authors = ["mani"]
 license = "MIT"

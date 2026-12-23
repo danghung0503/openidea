@@ -187,6 +187,13 @@ scheme = {
     "--syn-keyword": PURPLE,
     "--syn-string": GREEN,
     "--syn-type": YELLOW,
+    # IntelliJ's Material Oceanic: interfaces are green italic, abstract classes green, type parameters orange.
+    "--syn-java-interface": GREEN,
+    "--syn-java-interface-italic": "italic",
+    "--syn-java-abstract-class": GREEN,
+    "--syn-java-type-parameter": ORANGE,
+    "--syn-javascript-interface": GREEN,
+    "--syn-javascript-interface-italic": "italic",
     "--syn-function": BLUE,
     "--syn-function-call": BLUE,
     "--syn-comment": COMMENT,
