@@ -12,7 +12,7 @@ const { emitLocalIdeEvent } = await import("@/platform/ipc");
 const { _emitEditorEvent } = await import("@/editor/api");
 const { lspDoc } = await import("./lsp");
 const { navigationExtension } = await import("./navigation");
-const { requestNavigation, invalidateConfigurationNavigation, installConfigurationNavigationEvents, navigationWord } =
+const { requestNavigation, invalidateConfigurationNavigation, installConfigurationNavigationEvents, navigationWord, placeholderKeyAt } =
   await import("./configurationNavigation");
 
 const target: Location = {
@@ -319,5 +319,20 @@ describe("configuration navigation result reuse", () => {
     await requestNavigation(view, 10, "definition");
     await requestNavigation(view, 10, "definition");
     expect(lspGoto).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("placeholderKeyAt", () => {
+  const line = '  @Value("${t24.api-key:abc}") String key;';
+  const at = (word: string) => line.indexOf(word) + 1;
+  it("covers the whole key from any of its parts", () => {
+    for (const part of ["t24", "api", "key:"]) {
+      const range = placeholderKeyAt(line, at(part));
+      expect(range && line.slice(range.from, range.to)).toBe("t24.api-key");
+    }
+  });
+  it("leaves the default value and code outside placeholders alone", () => {
+    expect(placeholderKeyAt(line, at("abc"))).toBeNull();
+    expect(placeholderKeyAt(line, at("String"))).toBeNull();
   });
 });
