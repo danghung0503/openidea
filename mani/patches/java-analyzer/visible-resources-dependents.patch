@@ -1,0 +1,130 @@
+diff --git a/crates/ide-db/src/spring.rs b/crates/ide-db/src/spring.rs
+index 6141e2a..08da7b2 100644
+--- a/crates/ide-db/src/spring.rs
++++ b/crates/ide-db/src/spring.rs
+@@ -51,7 +51,9 @@ pub fn workspace_has_spring_config(db: &dyn Db) -> bool {
+     })
+ }
+ 
+-/// 一个模块能看到的配置文件：它自己的、它依赖的模块的，以及不属于任何模块的。
++/// 一个模块能看到的配置文件：它自己的、它（传递）依赖的模块的、（传递）依赖它的模块的，
++/// 以及不属于任何模块的。库模块里的 `@Value` 在运行时读的是引用它的应用模块的
++/// `application.yml`，所以依赖它的模块的配置也要可见（和 IntelliJ IDEA 一致）。
+ /// `module` 为 `None` 时全部可见。
+ pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceFile> {
+     let ws = workspace(db);
+@@ -64,17 +66,7 @@ pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceF
+     let Some(module) = module else {
+         return resources.into_iter().cloned().collect();
+     };
+-    let project = ws.project(db);
+-    let mut visible = vec![module];
+-    if let Some(data) = project.modules.get(module.0 as usize) {
+-        for dependency in &data.dependencies {
+-            match dependency.target {
+-                base_db::DependencyTarget::Module(id)
+-                | base_db::DependencyTarget::ModuleTests(id) => visible.push(id),
+-                base_db::DependencyTarget::Library(_) => {}
+-            }
+-        }
+-    }
++    let visible = related_modules(&ws.project(db).modules, module);
+     resources
+         .into_iter()
+         .filter(|r| r.module.is_none_or(|m| visible.contains(&m)))
+@@ -82,6 +74,51 @@ pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceF
+         .collect()
+ }
+ 
++/// `module` 自己，加上它传递依赖的模块和传递依赖它的模块。
++fn related_modules(modules: &[base_db::ModuleData], module: ModuleId) -> Vec<ModuleId> {
++    let deps = |id: ModuleId| {
++        modules
++            .get(id.0 as usize)
++            .into_iter()
++            .flat_map(|data| data.dependencies.iter())
++            .filter_map(|dependency| match dependency.target {
++                base_db::DependencyTarget::Module(id)
++                | base_db::DependencyTarget::ModuleTests(id) => Some(id),
++                base_db::DependencyTarget::Library(_) => None,
++            })
++    };
++    let mut visible = vec![module];
++    // 向下：传递依赖
++    let mut i = 0;
++    while i < visible.len() {
++        for id in deps(visible[i]) {
++            if !visible.contains(&id) {
++                visible.push(id);
++            }
++        }
++        i += 1;
++    }
++    // 向上：传递依赖它的模块
++    let mut users = vec![module];
++    let mut changed = true;
++    while changed {
++        changed = false;
++        for index in 0..modules.len() {
++            let id = ModuleId(index as u32);
++            if !users.contains(&id) && deps(id).any(|d| users.contains(&d)) {
++                users.push(id);
++                changed = true;
++            }
++        }
++    }
++    for id in users {
++        if !visible.contains(&id) {
++            visible.push(id);
++        }
++    }
++    visible
++}
++
+ /// 模块能看到的全部配置项。
+ pub fn config_properties(db: &dyn Db, module: Option<ModuleId>) -> Vec<ConfigProperty> {
+     let mut out = Vec::new();
+diff --git a/evals/scenarios/frameworks/spring_value_in_library_module.java b/evals/scenarios/frameworks/spring_value_in_library_module.java
+new file mode 100644
+index 0000000..69edcb6
+--- /dev/null
++++ b/evals/scenarios/frameworks/spring_value_in_library_module.java
+@@ -0,0 +1,38 @@
++//? module app core lib:spring
++//? module core lib:spring
++//? module tool lib:spring
++//- /core/src/main/java/core/GridService.java module:core
++package core;
++
++import org.springframework.beans.factory.annotation.Value;
++
++class GridService {
++    @Value("${/*@core*/dbstudio.grid.query-timeout:30s}")
++    String queryTimeout;
++}
++
++//- /tool/src/main/java/tool/Other.java module:tool
++package tool;
++
++import org.springframework.beans.factory.annotation.Value;
++
++class Other {
++    @Value("${/*@tool*/dbstudio.grid.query-timeout:30s}")
++    String queryTimeout;
++}
++
++//- /org/springframework/beans/factory/annotation/Value.java lib:spring
++package org.springframework.beans.factory.annotation;
++
++public @interface Value {
++    String value();
++}
++
++//- /app/src/main/resources/application.yml module:app
++dbstudio:
++  grid:
++    /*@appdef*/query-timeout: 30s
++
++//? def core -> appdef
++//? def tool -> none
++//? refs appdef = core

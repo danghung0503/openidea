@@ -1,0 +1,13 @@
+id = "mani.material-oceanic"
+name = "Material Oceanic"
+version = "0.1.0"
+description = "Material Oceanic: IntelliJ Material Theme UI's Oceanic look (blue-grey surfaces, teal accent, Material syntax colours)"
+authors = ["mani"]
+license = "MIT"
+categories = ["themes"]
+icon = "icon.svg"
+engines.openidea = "^1.2"
+
+[[contributes.themes]]
+path = "themes/material-oceanic.theme.json"
+editor-scheme = "themes/material-oceanic.scheme.json"

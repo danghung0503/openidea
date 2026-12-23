@@ -1,0 +1,155 @@
+diff --git a/crates/ide/src/config_file.rs b/crates/ide/src/config_file.rs
+index aa9458b..ca2968c 100644
+--- a/crates/ide/src/config_file.rs
++++ b/crates/ide/src/config_file.rs
+@@ -13,10 +13,10 @@ use syntax::TextSize;
+ 
+ use crate::{
+     hover::HoverResult,
+-    navigation::{to_nav, NavigationTarget},
++    navigation::{to_nav, NavFile, NavigationTarget},
+     references::{AccessKind, ReferenceItem, UsageKind},
+     spring_config::workspace_property_uses,
+-    RangeInfo,
++    RangeInfo, SymbolKind,
+ };
+ 
+ fn decl_definition(decl: PropertyDecl) -> Definition {
+@@ -173,9 +173,39 @@ pub(crate) fn goto_definition(
+     offset: TextSize,
+ ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
+     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
+-    let platform = hir::Platform::of_resource(db, resource);
++    // 和 IntelliJ IDEA 一样：键上 Ctrl+点击先列出 Java 里读它的地方（`@Value`、`getProperty`、
++    // `@ConditionalOnProperty`），再加上绑定它的 `@ConfigurationProperties` 成员 / 依赖库里的类。
++    // 只给元数据目标时，`server.port` 这类 Spring Boot 自带的键永远回不到自己的 `@Value`。
++    let mut info: Vec<NavigationTarget> = find_all_refs(db, resource, offset, false)
++        .unwrap_or_default()
++        .into_iter()
++        .map(|item| reference_target(&key, item))
++        .collect();
++    if let Some(def) = metadata_definition(db, hir::Platform::of_resource(db, resource), &key) {
++        info.extend(to_nav(db, &def));
++    }
++    (!info.is_empty()).then_some(RangeInfo { range, info })
++}
++
++/// Java 里读配置键的一处，作为跳转目标。
++fn reference_target(key: &str, item: ReferenceItem) -> NavigationTarget {
++    NavigationTarget {
++        file: NavFile::Source(item.file_id),
++        full_range: item.range,
++        focus_range: item.range,
++        name: key.into(),
++        kind: SymbolKind::Field,
++        container: None,
++        detail: None,
++        deprecated: false,
++        key: None,
++    }
++}
++
++/// 绑定配置键的 `@ConfigurationProperties` 成员，或声明它的依赖库里的类。
++fn metadata_definition(db: &dyn Db, platform: hir::Platform, key: &str) -> Option<Definition> {
+     let set = MetadataSet::load(db, platform);
+-    let def = match set.resolve(&key) {
++    let def = match set.resolve(key) {
+         KeyMatch::Property(property) | KeyMatch::Within(property) => match property.decl {
+             Some(decl) => decl_definition(decl),
+             None => library_member(
+@@ -194,10 +224,7 @@ pub(crate) fn goto_definition(
+         },
+         KeyMatch::Unknown { .. } => return None,
+     };
+-    Some(RangeInfo {
+-        range,
+-        info: to_nav(db, &def).into_iter().collect(),
+-    })
++    Some(def)
+ }
+ 
+ /// 光标所在配置键的引用：工作区里能看到这个配置文件的 Java 文件中，跳转到定义会落到这个键的
+diff --git a/evals/scenarios/frameworks/spring_config_key_goto_value.java b/evals/scenarios/frameworks/spring_config_key_goto_value.java
+new file mode 100644
+index 0000000..69ffa4e
+--- /dev/null
++++ b/evals/scenarios/frameworks/spring_config_key_goto_value.java
+@@ -0,0 +1,78 @@
++//? module app lib:spring lib:boot
++//- /app/src/main/java/app/Service.java module:app
++package app;
++
++import org.springframework.beans.factory.annotation.Value;
++
++class Service {
++    @Value("${/*@portuse*/server.port}")
++    int port;
++
++    @Value("${/*@plainuse*/app.plain}")
++    String plain;
++
++    @Value("${/*@hostuse*/app.mail.host}")
++    String host;
++}
++
++//- /app/src/main/java/app/MailProps.java module:app
++package app;
++
++import org.springframework.boot.context.properties.ConfigurationProperties;
++
++@ConfigurationProperties(prefix = "app.mail")
++class MailProps {
++    private String /*@hostdecl*/host;
++    public void setHost(String host) { this.host = host; }
++}
++
++//- /org/springframework/boot/context/properties/ConfigurationProperties.java lib:spring
++package org.springframework.boot.context.properties;
++
++public @interface ConfigurationProperties {
++    String value() default "";
++    String prefix() default "";
++}
++
++//- /app/src/main/java/app/Other.java module:app
++package app;
++
++import org.springframework.beans.factory.annotation.Value;
++
++class Other {
++    @Value("${/*@plainuse2*/app.plain:x}")
++    String plain;
++}
++
++//- /org/springframework/beans/factory/annotation/Value.java lib:spring
++package org.springframework.beans.factory.annotation;
++
++public @interface Value {
++    String value();
++}
++
++//- /org/example/boot/ServerProperties.java lib:boot
++package org.example.boot;
++
++public class ServerProperties {
++    private Integer port;
++    public void setPort(Integer port) { this.port = port; }
++}
++
++//- /META-INF/spring-configuration-metadata.json lib:boot
++{"groups": [{"name": "server", "type": "org.example.boot.ServerProperties", "sourceType": "org.example.boot.ServerProperties"}],
++ "properties": [{"name": "server.port", "type": "java.lang.Integer", "sourceType": "org.example.boot.ServerProperties"}]}
++
++//- /app/src/main/resources/application.yml module:app
++server:
++  /*@port*/port: 8080
++app:
++  /*@plain*/plain: p
++  /*@unused*/unused: u
++  mail:
++    /*@host*/host: smtp
++
++//? def host -> hostuse hostdecl
++//? def port -> lib org.example.boot.ServerProperties
++//? def plain -> plainuse plainuse2
++//? def unused -> none

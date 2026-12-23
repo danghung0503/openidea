@@ -1,0 +1,112 @@
+name: mani bundle
+
+# Assembles the offline Windows x64 bundle (Spring Boot + Angular) and commits it, unzipped, to the
+# orphan branch `bundle`: the company network blocks *.githubusercontent.com (release assets, raw files),
+# but github.com / codeload.github.com work.
+#
+# Nothing is compiled here. mani/scripts/build-mac.sh --publish uploads the exes to the release
+# mani-<version>-<build>; this job adds the language servers, installed on Windows with OpenIDEA's own
+# installer (prefetch.exe), so layout, launchers and manifests are what the IDE writes itself.
+
+on:
+  push:
+    # gh release create makes the tag only once the exes are uploaded
+    tags: ["mani-*"]
+  workflow_dispatch:
+
+env:
+  THEME_URL: https://github.com/l0ng-ai/openidea-plugins/releases/download/index/lanfunoe.dark-plus-0.1.0.oiplugin
+  # OpenIDEA's tool ids (crates/ide-tools/src/registry.rs). No node.exe: tools/node_modules/.bin comes first
+  # on OpenIDEA's PATH and would hide the project's Node.
+  TOOLS: >-
+    java-analyzer jdtls java-debug lombok lemminx yaml-language-server
+    vtsls typescript-language-server angular-language-server
+    vscode-html-language-server vscode-css-language-server vscode-json-language-server
+    eslint prettier stylelint tailwindcss-language-server css-modules-kit typescript-styled-plugin
+    js-debug
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mani-bundle
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    if: github.repository == 'danghung0503/openidea'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: mani }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Download the exes built on the Mac
+        run: |
+          set -euo pipefail
+          source mani/versions.env
+          tag="mani-${OPENIDEA_TAG#v}-$MANI_BUILD"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::release $tag is missing: run mani/scripts/build-mac.sh --publish first"; exit 1
+          fi
+          mkdir exe && gh release download "$tag" -D exe
+          (cd exe && sha256sum -c SHA256SUMS)
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "JA=$JAVA_ANALYZER_TAG" >> "$GITHUB_ENV"
+      - name: Install tools with OpenIDEA's installer
+        run: ./exe/prefetch.exe "$RUNNER_TEMP/local" $TOOLS
+      - name: Assemble
+        run: |
+          set -euo pipefail
+          B=dist; mkdir -p $B/openidea $B/plugins
+          cp exe/*-mani-setup.exe $B/openidea/
+          cp -r "$RUNNER_TEMP/local/tools" $B/tools
+          rm -rf $B/tools/.staging-* $B/tools/.previous-* $B/tools/.downloads
+          mkdir -p $B/tools/java-analyzer-mani/bin
+          cp exe/java-analyzer-mani.exe $B/tools/java-analyzer-mani/bin/java-analyzer.exe
+          printf '{\n  "version": "%s-mani",\n  "source": "mani/patches/java-analyzer"\n}\n' "${JA#v}" > $B/tools/java-analyzer-mani/.openidea-tool.json
+          curl -fsSL -o "$B/plugins/$(basename "$THEME_URL")" "$THEME_URL"
+          python - <<'PY'
+          import pathlib, tomllib, zipfile
+          src = pathlib.Path("mani/themes/material-oceanic")
+          meta = tomllib.loads((src / "plugin.toml").read_text(encoding="utf-8"))
+          out = pathlib.Path("dist/plugins") / f"{meta['id']}-{meta['version']}.oiplugin"
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+              for name in ["plugin.toml", "icon.svg", "LICENSE", "NOTICE.md", "README.md"]:
+                  z.write(src / name, name)
+              for f in sorted((src / "themes").glob("*.json")):
+                  z.write(f, f"themes/{f.name}")
+          PY
+          cp mani/windows/install.ps1 mani/windows/install.cmd mani/README.md $B/
+          $B/tools/java-analyzer-mani/bin/java-analyzer.exe --version
+          du -sh $B
+          # GitHub rejects files over 100 MB; LFS objects are served from the blocked host
+          big=$(find $B -type f -size +95M); [[ -z $big ]] || { echo "::error::too large for git: $big"; exit 1; }
+      - name: Smoke test install.ps1 into a temp profile
+        shell: pwsh
+        run: |
+          $env:OPENIDEA_LOCAL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'smoke-local'
+          $env:OPENIDEA_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'smoke-config'
+          & ./dist/install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content (Join-Path $env:OPENIDEA_CONFIG_DIR 'ai.l0ng.openidea\settings.toml')
+      - name: Commit to branch `bundle`
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          printf '* -text\n' > .gitattributes
+          git init -q; git checkout -q -b bundle
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.longpaths true
+          git add -A
+          git commit -q -m "Offline bundle $TAG (Windows x64), java-analyzer $JA + fixes"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" bundle
