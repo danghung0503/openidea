@@ -30,6 +30,7 @@ import { CSS_TAGS } from "./cssTags";
 import { JS_TAGS } from "./jsTags";
 import { rustMacro, rustSelf } from "./highlight";
 import { docCommentTags } from "./docCommentTags";
+import { yamlPlaceholders } from "./placeholders";
 import { COMMENT_HOSTS, withCommentInjections } from "./commentHosts";
 import type { FencedCodeMode } from "./markdown";
 import { sqlEditorLanguage } from "../../sqlEditorLanguage";
@@ -758,8 +759,11 @@ const EXTRA_SUPPORT: Record<string, Extension[]> = {
 function patchSupport(desc: LanguageDescription, support: LanguageSupport): LanguageSupport {
   const extra = EXTRA_TAGS[desc.name];
   const props = [...(extra ? [styleTags(extra)] : []), ...(EXTRA_PROPS[desc.name] ?? [])];
+  const wrap = desc.name === "YAML" ? yamlPlaceholders : undefined;
   const language =
-    props.length && support.language instanceof LRLanguage ? support.language.configure({ props }) : support.language;
+    props.length && support.language instanceof LRLanguage
+      ? support.language.configure({ props, wrap })
+      : support.language;
   const host = COMMENT_HOSTS[desc.name];
   // `# language=sql` and `// language=sql` name the language of the string after them.
   const injected =
