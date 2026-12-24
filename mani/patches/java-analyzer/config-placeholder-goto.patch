@@ -1,0 +1,289 @@
+diff --git a/crates/ide/src/config_file.rs b/crates/ide/src/config_file.rs
+index ca2968c..26da83d 100644
+--- a/crates/ide/src/config_file.rs
++++ b/crates/ide/src/config_file.rs
+@@ -2,14 +2,14 @@
+ //! 键的类型、默认值、说明，以及跳到绑定它的 `@ConfigurationProperties` 成员（或依赖库里的类）。
+ //! 从键出发查引用：Java 代码里引用这个键的地方。
+ 
+-use base_db::{Db, ModuleId, ResourceFile};
++use base_db::{Db, FileId, ModuleId, ResourceFile};
+ use hir::{Definition, FieldId, MethodId};
+ use ide_db::{
+     javadoc::javadoc_to_markdown,
+     spring,
+     spring_metadata::{GroupMeta, KeyMatch, MetadataSet, PropertyDecl, PropertyMeta},
+ };
+-use syntax::TextSize;
++use syntax::{TextRange, TextSize};
+ 
+ use crate::{
+     hover::HoverResult,
+@@ -172,6 +172,9 @@ pub(crate) fn goto_definition(
+     resource: &ResourceFile,
+     offset: TextSize,
+ ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
++    if let Some(info) = placeholder_definition(db, resource, offset) {
++        return Some(info);
++    }
+     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
+     // 和 IntelliJ IDEA 一样：键上 Ctrl+点击先列出 Java 里读它的地方（`@Value`、`getProperty`、
+     // `@ConditionalOnProperty`），再加上绑定它的 `@ConfigurationProperties` 成员 / 依赖库里的类。
+@@ -179,7 +182,7 @@ pub(crate) fn goto_definition(
+     let mut info: Vec<NavigationTarget> = find_all_refs(db, resource, offset, false)
+         .unwrap_or_default()
+         .into_iter()
+-        .map(|item| reference_target(&key, item))
++        .map(|item| config_target(item.file_id, item.range, &key))
+         .collect();
+     if let Some(def) = metadata_definition(db, hir::Platform::of_resource(db, resource), &key) {
+         info.extend(to_nav(db, &def));
+@@ -187,12 +190,42 @@ pub(crate) fn goto_definition(
+     (!info.is_empty()).then_some(RangeInfo { range, info })
+ }
+ 
+-/// Java 里读配置键的一处，作为跳转目标。
+-fn reference_target(key: &str, item: ReferenceItem) -> NavigationTarget {
++/// 值里的 `${key}`：声明这个键的配置文件（同一个文件、别的 profile、能看到的别的模块），
++/// 都没有声明时退回绑定它的 `@ConfigurationProperties` 成员 / 依赖库里的类。
++fn placeholder_definition(
++    db: &dyn Db,
++    resource: &ResourceFile,
++    offset: TextSize,
++) -> Option<RangeInfo<Vec<NavigationTarget>>> {
++    let placeholder = spring::config_placeholders(&resource.name, &resource.text)
++        .into_iter()
++        .find(|p| p.key_range.contains_inclusive(offset))?;
++    let range = placeholder.key_range;
++    // `port: ${port:1}`：引用所在的这一项自己不是声明
++    let own_line = |key: TextRange| {
++        key.end() <= range.start()
++            && !resource.text[usize::from(key.end())..usize::from(range.start())].contains('\n')
++    };
++    let mut info: Vec<NavigationTarget> =
++        spring::matching_properties(db, resource.module, &placeholder.key)
++            .into_iter()
++            .filter(|p| p.file_id != resource.file_id || !own_line(p.key_range))
++            .map(|p| config_target(p.file_id, p.key_range, &p.key))
++            .collect();
++    if info.is_empty() {
++        let platform = hir::Platform::of_resource(db, resource);
++        let def = metadata_definition(db, platform, &placeholder.key)?;
++        info.extend(to_nav(db, &def));
++    }
++    (!info.is_empty()).then_some(RangeInfo { range, info })
++}
++
++/// 配置键的声明，或者读它的一处（Java 或配置文件里），作为跳转目标。
++fn config_target(file_id: FileId, range: TextRange, key: &str) -> NavigationTarget {
+     NavigationTarget {
+-        file: NavFile::Source(item.file_id),
+-        full_range: item.range,
+-        focus_range: item.range,
++        file: NavFile::Source(file_id),
++        full_range: range,
++        focus_range: range,
+         name: key.into(),
+         kind: SymbolKind::Field,
+         container: None,
+@@ -271,6 +304,34 @@ pub(crate) fn find_all_refs(
+             is_declaration: false,
+         });
+     }
++    // 别的配置项（同一个文件、别的 profile、别的模块）的值里引用它的 `${key}`
++    for user in base_db::workspace(db)
++        .resources(db)
++        .iter()
++        .filter(|r| spring::is_config_name(&r.name) && r.text.contains("${"))
++    {
++        let visible = *sees_resource.entry(user.module).or_insert_with(|| {
++            spring::visible_resources(db, user.module)
++                .iter()
++                .any(|r| r.file_id == resource.file_id)
++        });
++        if !visible {
++            continue;
++        }
++        for placeholder in spring::config_placeholders(&user.name, &user.text)
++            .into_iter()
++            .filter(|p| spring::canonical(&p.key) == wanted)
++        {
++            res.push(ReferenceItem {
++                file_id: user.file_id,
++                range: placeholder.key_range,
++                access: AccessKind::Read,
++                kind: UsageKind::Unknown,
++                is_write: false,
++                is_declaration: false,
++            });
++        }
++    }
+     if include_declaration {
+         res.push(ReferenceItem {
+             file_id: resource.file_id,
+diff --git a/crates/ide-db/src/spring.rs b/crates/ide-db/src/spring.rs
+index 08da7b2..eeddf3b 100644
+--- a/crates/ide-db/src/spring.rs
++++ b/crates/ide-db/src/spring.rs
+@@ -433,6 +433,66 @@ pub fn placeholders(literal: &SyntaxToken) -> Vec<Placeholder> {
+     out
+ }
+ 
++/// 配置文件的值里引用别的配置项的占位符：`dir: ${app.home:${user.home}/x}` 里的 `app.home`
++/// 和 `user.home`。注释里的、转义的（`\${...}`）和 `${{ ... }}` 不算。
++pub fn config_placeholders(name: &str, text: &str) -> Vec<Placeholder> {
++    let yaml = !name.ends_with(".properties");
++    let mut out = Vec::new();
++    let mut offset = 0;
++    for raw in text.split_inclusive('\n') {
++        let line_start = offset;
++        offset += raw.len();
++        let content = raw.trim_start();
++        if content.starts_with('#') || (!yaml && content.starts_with('!')) {
++            continue;
++        }
++        let line = if yaml { strip_yaml_comment(raw) } else { raw };
++        let mut search = 0;
++        while let Some(found) = line[search..].find("${") {
++            let key_start = search + found + 2;
++            search = key_start;
++            if line[..key_start - 2].ends_with('\\') {
++                continue;
++            }
++            let rest = &line[key_start..];
++            let key_len = rest
++                .find([':', '}', '{', '"', '\'', '$', '\r', '\n'])
++                .unwrap_or(rest.len());
++            let key = rest[..key_len].trim();
++            // 没写完的占位符没有可跳转的键
++            if key.is_empty() || !rest[key_len..].starts_with([':', '}']) {
++                continue;
++            }
++            out.push(Placeholder {
++                key: key.to_owned(),
++                key_range: range(line_start + key_start, line_start + key_start + key_len),
++                has_default: rest[key_len..].starts_with(':'),
++            });
++        }
++    }
++    out
++}
++
++/// 去掉 YAML 行尾的注释：引号外、前面有空白的 `#` 开始。
++fn strip_yaml_comment(line: &str) -> &str {
++    let mut quote = None;
++    let mut previous = ' ';
++    for (i, c) in line.char_indices() {
++        match quote {
++            Some(q) if c == q => quote = None,
++            Some(_) => {}
++            // 引号只在标量开头才是引号：`it's` 里的不是
++            None if matches!(c, '"' | '\'') && matches!(previous, ' ' | '\t' | '[' | '{' | ',') => {
++                quote = Some(c)
++            }
++            None if c == '#' && matches!(previous, ' ' | '\t') => return &line[..i],
++            None => {}
++        }
++        previous = c;
++    }
++    line
++}
++
+ /// 字符串字面量所在的配置引用：`@Value("...")` 的值（返回其中的占位符），
+ /// `xxx.getProperty("key")` 的第一个实参（整个字面量就是键），
+ /// 或者 `@ConditionalOnProperty` 的 `name` / `value` 里的一个名字。
+@@ -993,6 +1053,34 @@ mod tests {
+         out
+     }
+ 
++    #[test]
++    fn placeholders_in_config_files() {
++        let keys = |name: &str, text: &str| -> Vec<String> {
++            config_placeholders(name, text)
++                .into_iter()
++                .inspect(|p| {
++                    let range = usize::from(p.key_range.start())..usize::from(p.key_range.end());
++                    assert_eq!(text[range].trim(), p.key);
++                })
++                .map(|p| p.key)
++                .collect()
++        };
++        assert_eq!(
++            keys(
++                "application.yml",
++                "dir: ${APP_HOME:${user.home}/.app} # ${no}\n# ${no}\nurl: \"a # ${b.c}\"\nit: it's ${d} # it's ${no}\nraw: \\${no}\nci: ${{ no }}\nopen: ${no\n"
++            ),
++            ["APP_HOME", "user.home", "b.c", "d"]
++        );
++        assert_eq!(
++            keys(
++                "application.properties",
++                "a=${x} # ${y}\r\n! ${no}\n  # ${no}\n"
++            ),
++            ["x", "y"]
++        );
++    }
++
+     #[test]
+     fn properties() {
+         let got = collect(
+diff --git a/evals/scenarios/frameworks/spring_config_placeholder_goto.java b/evals/scenarios/frameworks/spring_config_placeholder_goto.java
+new file mode 100644
+index 0000000..d4980d8
+--- /dev/null
++++ b/evals/scenarios/frameworks/spring_config_placeholder_goto.java
+@@ -0,0 +1,54 @@
++//? module app core lib:spring
++//? module core lib:spring
++//? module tool lib:spring
++//- /core/src/main/java/core/Mail.java module:core
++package core;
++
++import org.springframework.beans.factory.annotation.Value;
++
++class Mail {
++    @Value("${/*@javause*/app.mail.host}")
++    String host;
++}
++
++//- /org/springframework/beans/factory/annotation/Value.java lib:spring
++package org.springframework.beans.factory.annotation;
++
++public @interface Value {
++    String value();
++}
++
++//- /app/src/main/resources/application.yml module:app
++app:
++  /*@home*/home: /srv
++  data: ${/*@same*/app.home}/data
++  /*@selfkey*/self: ${/*@self*/app.self:x}
++  mail:
++    /*@host*/host: smtp
++  dir: ${APP_ENV:${/*@nested*/app.home}/.app}
++  env: ${/*@env*/APP_ENV:x}
++  # ${/*@comment*/app.home}
++
++//- /app/src/main/resources/application-sit.yml module:app
++smtp:
++  url: "smtp://${/*@sit*/app.mail.host}:25"
++  core: ${/*@coreuse*/core.size}
++
++//- /core/src/main/resources/core.properties module:core
++/*@coresize*/core.size=5
++core.copy=${/*@props*/core.size}
++
++//- /tool/src/main/resources/application.yml module:tool
++x: ${/*@tool*/app.home}
++
++//? def same -> home
++//? def nested -> home
++//? def self -> none
++//? def env -> none
++//? def comment -> none
++//? def sit -> host
++//? def coreuse -> coresize
++//? def props -> coresize
++//? def tool -> none
++//? refs home = same nested
++//? def host -> javause sit
