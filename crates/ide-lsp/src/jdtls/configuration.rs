@@ -3,9 +3,9 @@
 //! blocking worker; open buffers always win over cached disk contents.
 use super::*;
 use crate::text::Encoding;
-use crate::types::{References, ReferencesIncomplete};
+use crate::types::{InlayHint, References, ReferencesIncomplete};
 use crate::{DocSnap, Target};
-use ide_core::{Location, Pos};
+use ide_core::{Location, Pos, Range};
 use ide_language::{ConfigurationKey, Syntax};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -65,6 +65,15 @@ fn spring_configuration_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     (name.starts_with("application") || name.starts_with("bootstrap"))
         && [".properties", ".yml", ".yaml"].iter().any(|ext| name.ends_with(ext))
+}
+
+/// Whether the text can hold a cron expression at all: most configuration files have none,
+/// and need not be opened on java-analyzer whenever they scroll.
+fn may_hold_cron(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cron"))
+            || line.split_once([':', '=']).is_some_and(|(_, value)| value.split_whitespace().count() >= 6)
+    })
 }
 
 fn language(path: &Path) -> Option<LanguageId> {
@@ -232,6 +241,71 @@ impl LspManager {
         }
     }
 
+    fn configuration_java_analyzer(&self, path: &Path) -> Option<Arc<Server>> {
+        if !spring_configuration_file(path) {
+            return None;
+        }
+        self.servers_for(&LanguageId::new("java"), path).into_iter().find(|s| s.name == JAVA_ANALYZER)
+    }
+
+    /// Whether `path` is a Spring Boot configuration file java-analyzer is the Java server for, running or not.
+    pub(crate) fn java_analyzer_reads_configuration(&self, path: &Path) -> bool {
+        self.configuration_java_analyzer(path).is_some()
+    }
+
+    /// The running java-analyzer, when it is the Java server for this Spring Boot configuration file.
+    fn java_analyzer_for_configuration(&self, snap: &DocSnap, provider: &str) -> Option<Target> {
+        let server = self.configuration_java_analyzer(&snap.path)?;
+        // Never started nor waited for here: a Ctrl-hover probe would hold it, and a start
+        // invalidates the editor's pending navigation.
+        let run = server.running().filter(|_| !server.is_loading())?;
+        let doc_caps = run.caps.read().for_document(snap.language.as_str(), &snap.path).map(Arc::new);
+        let provided = doc_caps.as_deref().map_or_else(|| run.caps.read().has(provider), |caps| caps.has(provider));
+        provided.then_some(Target { server, run, doc_caps })
+    }
+
+    /// java-analyzer's inlay hints for a Spring Boot configuration file: what its cron
+    /// expressions mean. Empty when it is not there, not ready or has none.
+    pub(crate) async fn configuration_inlay_hints(&self, snap: &DocSnap, range: Range) -> Vec<InlayHint> {
+        if !may_hold_cron(snap.text.as_str()) {
+            return Vec::new();
+        }
+        let Some(target) = self.java_analyzer_for_configuration(snap, "inlayHintProvider") else {
+            return Vec::new();
+        };
+        let mut held = crate::scope::TransientFiles::empty(self, &target);
+        if !held.hold_alone(&snap.path, &snap.language, snap.text.as_str()) {
+            return Vec::new();
+        }
+        let enc = target.run.caps.read().encoding;
+        let params = json!({
+            "textDocument": { "uri": crate::uri::path_to_uri(&snap.path) },
+            "range": snap.range(&target, range),
+        });
+        let hints = self
+            .call::<_, Option<Vec<lsp_types::InlayHint>>>(
+                &target,
+                "textDocument/inlayHint",
+                params,
+                None,
+                JAVA_ANALYZER_TIMEOUT,
+            )
+            .await;
+        drop(held);
+        let conv = self.conv(enc);
+        match hints {
+            Ok(hints) => hints
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| crate::convert::inlay_hint(&conv, &snap.path, h))
+                .collect(),
+            Err(e) => {
+                tracing::debug!("java-analyzer configuration inlay hints unavailable: {e}");
+                Vec::new()
+            }
+        }
+    }
+
     /// java-analyzer answers definition and references on Spring Boot configuration files
     /// (`application*` / `bootstrap*`) itself, but they are not sent to it: where it is the Java
     /// server, the file is opened on it for this request. Anything else (not ready yet, still
@@ -244,25 +318,10 @@ impl LspManager {
         include_declaration: bool,
         cancel: &CancellationToken,
     ) -> IdeResult<Option<References>> {
-        if !spring_configuration_file(&snap.path) {
-            return Ok(None);
-        }
-        let Some(server) =
-            self.servers_for(&LanguageId::new("java"), &snap.path).into_iter().find(|s| s.name == JAVA_ANALYZER)
-        else {
-            return Ok(None);
-        };
-        // Never started nor waited for here: a Ctrl-hover probe would hold it, and a start
-        // invalidates the editor's pending navigation.
-        let Some(run) = server.running().filter(|_| !server.is_loading()) else {
-            return Ok(None);
-        };
         let provider = if usages { "referencesProvider" } else { "definitionProvider" };
-        let doc_caps = run.caps.read().for_document(snap.language.as_str(), &snap.path).map(Arc::new);
-        if !doc_caps.as_deref().map_or_else(|| run.caps.read().has(provider), |caps| caps.has(provider)) {
+        let Some(target) = self.java_analyzer_for_configuration(snap, provider) else {
             return Ok(None);
-        }
-        let target = Target { server: server.clone(), run, doc_caps };
+        };
         let mut held = crate::scope::TransientFiles::empty(self, &target);
         if !held.hold_alone(&snap.path, &snap.language, snap.text.as_str()) {
             return Ok(None);
@@ -308,7 +367,7 @@ impl LspManager {
         if locations.is_empty() {
             return Ok(None);
         }
-        self.note_virtual(&server, locations.iter().map(|l| l.uri.as_deref()));
+        self.note_virtual(&target.server, locations.iter().map(|l| l.uri.as_deref()));
         Ok(Some(References { locations, ..Default::default() }))
     }
 
@@ -621,6 +680,13 @@ mod tests {
         assert_eq!(query(&HashMap::new()).incomplete, Some(ReferencesIncomplete::FilesSkipped));
         cancel.cancel();
         assert!(query(&HashMap::new()).locations.is_empty());
+    }
+
+    #[test]
+    fn only_files_that_may_hold_cron_are_asked_for_hints() {
+        assert!(may_hold_cron("job:\n  nightly: '0 30 2 * * *'\n"));
+        assert!(may_hold_cron("job.nightlyCron=@daily\n"));
+        assert!(!may_hold_cron("server:\n  port: 8080\n"));
     }
 
     #[test]

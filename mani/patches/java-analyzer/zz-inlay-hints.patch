@@ -1,0 +1,939 @@
+diff --git a/crates/ide/src/cron.rs b/crates/ide/src/cron.rs
+new file mode 100644
+index 0000000..c073f9d
+--- /dev/null
++++ b/crates/ide/src/cron.rs
+@@ -0,0 +1,431 @@
++//! 把 Spring 的 cron 表达式（秒 分 时 日 月 周，以及 `@daily` 这类宏）写成一句英文，
++//! 显示在代码旁边：`0 0/15 9-17 * * MON-FRI` → `every 15 minutes, 09:00–17:59, Monday–Friday`。
++//!
++//! 表达式不合法（字段数不对、超出范围、还没写完）时返回 `None`，什么都不显示。
++
++/// 一个字段里逗号分开的一项。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Item {
++    /// `5` 或 `9-17`（单个值时首尾相同）
++    Range(u32, u32),
++    /// `*/5`、`10/5`、`0-30/5`：起点、终点、步长
++    Step(u32, u32, u32),
++}
++
++/// `None` 表示 `*` / `?`，没有限制。
++type Field = Option<Vec<Item>>;
++
++const MONTHS: [&str; 12] = [
++    "January",
++    "February",
++    "March",
++    "April",
++    "May",
++    "June",
++    "July",
++    "August",
++    "September",
++    "October",
++    "November",
++    "December",
++];
++const DAYS: [&str; 7] = [
++    "Monday",
++    "Tuesday",
++    "Wednesday",
++    "Thursday",
++    "Friday",
++    "Saturday",
++    "Sunday",
++];
++
++/// 表达式的含义；`-` 是 Spring 里关掉定时任务的写法。
++pub(crate) fn describe(expression: &str) -> Option<String> {
++    let expression = expression.trim();
++    let expanded = match expression {
++        "-" => return Some("disabled".to_owned()),
++        "@yearly" | "@annually" => "0 0 0 1 1 *",
++        "@monthly" => "0 0 0 1 * *",
++        "@weekly" => "0 0 0 * * 0",
++        "@daily" | "@midnight" => "0 0 0 * * *",
++        "@hourly" => "0 0 * * * *",
++        other => other,
++    };
++    let fields: Vec<&str> = expanded.split_whitespace().collect();
++    let [second, minute, hour, day, month, weekday] = fields[..] else {
++        return None;
++    };
++    let second = field(second, 0, 59, &|_| None)?;
++    let minute = field(minute, 0, 59, &|_| None)?;
++    let hour = field(hour, 0, 23, &|_| None)?;
++    let day = day_of_month(day)?;
++    let month = field(month, 1, 12, &|name| short_name(name, &MONTHS))?;
++    let weekday = day_of_week(weekday)?;
++
++    let (time, fixed) = time_of_day(&second, &minute, &hour);
++    let month = month.map(|items| list(&items, &|v| MONTHS[v as usize - 1].to_owned()));
++    // 日和周都写了时，Spring 要求两个都满足
++    let date = match (day, weekday) {
++        (None, None) => None,
++        (Some(day), None) => Some(day),
++        (None, Some(weekday)) => Some(weekday),
++        (Some(day), Some(weekday)) => {
++            let weekday = weekday.trim_start_matches("on ");
++            Some(format!("{day} if it is {weekday}"))
++        }
++    };
++    Some(match (date, month) {
++        (None, None) if fixed => format!("every day {time}"),
++        (None, None) => time,
++        (Some(date), None) => format!("{time}, {date}"),
++        (None, Some(month)) if fixed => format!("every day in {month} {time}"),
++        (None, Some(month)) => format!("{time}, in {month}"),
++        (Some(date), Some(month)) => format!("{time}, {date}, in {month}"),
++    })
++}
++
++fn short_name(name: &str, names: &[&str]) -> Option<u32> {
++    let index = names
++        .iter()
++        .position(|full| name.len() == 3 && full[..3].eq_ignore_ascii_case(name))?;
++    Some(index as u32 + 1)
++}
++
++fn field(text: &str, min: u32, max: u32, named: &dyn Fn(&str) -> Option<u32>) -> Option<Field> {
++    if matches!(text, "*" | "?") {
++        return Some(None);
++    }
++    let value = |text: &str| -> Option<u32> {
++        let value = named(text).or_else(|| {
++            (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
++                .then(|| text.parse().ok())
++                .flatten()
++        })?;
++        (min..=max).contains(&value).then_some(value)
++    };
++    let mut items = Vec::new();
++    for part in text.split(',') {
++        let (range, step) = match part.split_once('/') {
++            Some((range, step)) => {
++                let step = step.parse::<u32>().ok().filter(|s| *s > 0)?;
++                (range, Some(step))
++            }
++            None => (part, None),
++        };
++        let (from, to, open) = if range == "*" {
++            (min, max, true)
++        } else if let Some((from, to)) = range.split_once('-') {
++            (value(from)?, value(to)?, false)
++        } else {
++            let from = value(range)?;
++            (from, from, true)
++        };
++        if from > to {
++            return None;
++        }
++        items.push(match step {
++            // `10/5`：从 10 开始一直到最大值
++            Some(step) => Item::Step(from, if open { max } else { to }, step),
++            None => Item::Range(from, to),
++        });
++    }
++    // `*/1`、`0-59` 就是没有限制
++    let all = items
++        .iter()
++        .any(|i| matches!(i, Item::Range(f, t) | Item::Step(f, t, 1) if *f == min && *t == max));
++    Some((!all).then_some(items))
++}
++
++fn day_of_month(text: &str) -> Option<Option<String>> {
++    if text == "L" {
++        return Some(Some("on the last day of the month".to_owned()));
++    }
++    if text == "LW" {
++        return Some(Some("on the last weekday of the month".to_owned()));
++    }
++    if let Some(before) = text.strip_prefix("L-") {
++        let days: u32 = before.parse().ok().filter(|d| (1..=30).contains(d))?;
++        let days = plural(days, "day");
++        return Some(Some(format!("{days} before the last day of the month")));
++    }
++    if let Some(day) = text.strip_suffix('W') {
++        let day: u32 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
++        return Some(Some(format!(
++            "on the weekday nearest day {day} of the month"
++        )));
++    }
++    let Some(items) = field(text, 1, 31, &|_| None)? else {
++        return Some(None);
++    };
++    Some(Some(match items[..] {
++        [Item::Step(1, 31, step)] => format!("every {}", plural(step, "day")),
++        [Item::Range(from, to)] if from == to => format!("on day {from} of the month"),
++        _ => format!("on days {} of the month", list(&items, &|v| v.to_string())),
++    }))
++}
++
++fn day_of_week(text: &str) -> Option<Option<String>> {
++    // 0 和 7 都是周日
++    let value = |text: &str| -> Option<u32> {
++        short_name(text, &DAYS).or_else(|| match text.parse::<u32>().ok()? {
++            0 => Some(7),
++            day @ 1..=7 => Some(day),
++            _ => None,
++        })
++    };
++    let name = |day: u32| DAYS[day as usize - 1].to_owned();
++    if let Some((day, nth)) = text.split_once('#') {
++        let nth = match nth {
++            "1" => "first",
++            "2" => "second",
++            "3" => "third",
++            "4" => "fourth",
++            "5" => "fifth",
++            _ => return None,
++        };
++        return Some(Some(format!(
++            "on the {nth} {} of the month",
++            name(value(day)?)
++        )));
++    }
++    if let Some(day) = text.strip_suffix('L') {
++        return Some(Some(format!(
++            "on the last {} of the month",
++            name(value(day)?)
++        )));
++    }
++    // `0-5`（周日到周五）按 0 开头写时，拆成周日加上剩下的
++    let normalized: String = text
++        .split(',')
++        .map(|part| match part.strip_prefix("0-") {
++            Some(rest) if !rest.starts_with('0') => format!("1-{rest},7"),
++            _ => part.to_owned(),
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    let Some(items) = field(&normalized, 1, 7, &value)? else {
++        return Some(None);
++    };
++    let days = list(&items, &name);
++    Some(Some(match items[..] {
++        [Item::Range(from, to)] if from != to => days,
++        _ => format!("on {days}"),
++    }))
++}
++
++/// 一天里的时间，以及它是不是固定的几个时刻（`at 02:30`，而不是 `every 5 minutes`）。
++fn time_of_day(second: &Field, minute: &Field, hour: &Field) -> (String, bool) {
++    let exact_second = single(second);
++    let suffix = match exact_second {
++        Some(0) => String::new(),
++        Some(s) => format!(" at second {s}"),
++        None => String::new(),
++    };
++    // 固定时刻：秒、分是单个值，时是几个单独的值
++    if let (Some(s), Some(m), Some(hours)) = (exact_second, single(minute), singles(hour)) {
++        let times: Vec<String> = hours
++            .iter()
++            .map(|h| match s {
++                0 => format!("{h:02}:{m:02}"),
++                _ => format!("{h:02}:{m:02}:{s:02}"),
++            })
++            .collect();
++        return (format!("at {}", join(&times)), true);
++    }
++    let base = match (exact_second, second, minute) {
++        // 秒上有变化：分钟写了限制时补在后面
++        (None, second, minute) => {
++            let every = every(second, 59, "second");
++            match minute {
++                None => every,
++                Some(items) => format!("{every}, at minute {}", list(items, &|v| v.to_string())),
++            }
++        }
++        (Some(_), _, _) => match single(minute) {
++            Some(m) => {
++                let past = match m {
++                    0 => String::new(),
++                    _ => format!(" at minute {m}"),
++                };
++                return match hour {
++                    None => (format!("every hour{past}{suffix}"), false),
++                    Some(items) => match items[..] {
++                        [Item::Step(0, 23, step)] => (
++                            format!("every {}{past}{suffix}", plural(step, "hour")),
++                            false,
++                        ),
++                        [Item::Range(from, to)] => {
++                            let window = format!("{from:02}:{m:02}–{to:02}:{m:02}");
++                            (format!("every hour{suffix}, {window}"), false)
++                        }
++                        _ => {
++                            let hours = list(items, &|v| format!("{v:02}:{m:02}"));
++                            (format!("at {hours}{suffix}"), false)
++                        }
++                    },
++                };
++            }
++            None => format!("{}{suffix}", every(minute, 59, "minute")),
++        },
++    };
++    let window = match hour {
++        None => return (base, false),
++        Some(items) => match items[..] {
++            [Item::Step(0, 23, step)] => format!("every {}", plural(step, "hour")),
++            [Item::Range(from, to)] => format!("{from:02}:00–{to:02}:59"),
++            _ => format!("in hours {}", list(items, &|v| v.to_string())),
++        },
++    };
++    (format!("{base}, {window}"), false)
++}
++
++fn every(field: &Field, max: u32, unit: &str) -> String {
++    let Some(items) = field else {
++        return format!("every {unit}");
++    };
++    match items[..] {
++        [Item::Step(from, to, step)] if to == max => {
++            let start = match from {
++                0 => String::new(),
++                _ => format!(" from {unit} {from}"),
++            };
++            format!("every {}{start}", plural(step, unit))
++        }
++        _ => format!("at {unit} {}", list(items, &|v| v.to_string())),
++    }
++}
++
++fn single(field: &Field) -> Option<u32> {
++    match field.as_deref()? {
++        [Item::Range(from, to)] if from == to => Some(*from),
++        _ => None,
++    }
++}
++
++fn singles(field: &Field) -> Option<Vec<u32>> {
++    field
++        .as_deref()?
++        .iter()
++        .map(|item| match item {
++            Item::Range(from, to) if from == to => Some(*from),
++            _ => None,
++        })
++        .collect()
++}
++
++fn plural(count: u32, unit: &str) -> String {
++    match count {
++        1 => unit.to_owned(),
++        _ => format!("{count} {unit}s"),
++    }
++}
++
++fn list(items: &[Item], show: &dyn Fn(u32) -> String) -> String {
++    let parts: Vec<String> = items
++        .iter()
++        .map(|item| match *item {
++            Item::Range(from, to) if from == to => show(from),
++            Item::Range(from, to) => format!("{}–{}", show(from), show(to)),
++            Item::Step(from, to, step) => format!("{}–{} step {step}", show(from), show(to)),
++        })
++        .collect();
++    join(&parts)
++}
++
++fn join(parts: &[String]) -> String {
++    match parts {
++        [] => String::new(),
++        [only] => only.clone(),
++        [first @ .., last] => format!("{} and {last}", first.join(", ")),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::describe;
++
++    #[test]
++    fn descriptions() {
++        for (cron, expected) in [
++            ("0 0 * * * *", "every hour"),
++            ("0 15 * * * *", "every hour at minute 15"),
++            ("* * * * * *", "every second"),
++            ("*/10 * * * * *", "every 10 seconds"),
++            ("0 * * * * *", "every minute"),
++            ("30 * * * * *", "every minute at second 30"),
++            ("0 */5 * * * *", "every 5 minutes"),
++            (
++                "0 0/15 9-17 * * MON-FRI",
++                "every 15 minutes, 09:00–17:59, Monday–Friday",
++            ),
++            ("0 5/15 * * * *", "every 15 minutes from minute 5"),
++            ("0 0 */2 * * *", "every 2 hours"),
++            ("0 30 */2 * * *", "every 2 hours at minute 30"),
++            ("0 0 8-18 * * *", "every hour, 08:00–18:00"),
++            ("0 30 2 * * *", "every day at 02:30"),
++            ("5 30 2 * * ?", "every day at 02:30:05"),
++            ("0 0 8,12,18 * * *", "every day at 08:00, 12:00 and 18:00"),
++            ("0 0 6 * * MON", "at 06:00, on Monday"),
++            ("0 0 6 * * 0", "at 06:00, on Sunday"),
++            ("0 0 6 * * 7", "at 06:00, on Sunday"),
++            ("0 0 6 * * SAT,SUN", "at 06:00, on Saturday and Sunday"),
++            ("0 0 6 * * 0-2", "at 06:00, on Monday–Tuesday and Sunday"),
++            ("0 0 0 1 * *", "at 00:00, on day 1 of the month"),
++            ("0 0 0 L * *", "at 00:00, on the last day of the month"),
++            (
++                "0 0 0 L-3 * *",
++                "at 00:00, 3 days before the last day of the month",
++            ),
++            ("0 0 0 LW * *", "at 00:00, on the last weekday of the month"),
++            (
++                "0 0 0 15W * *",
++                "at 00:00, on the weekday nearest day 15 of the month",
++            ),
++            ("0 0 0 * * 5L", "at 00:00, on the last Friday of the month"),
++            (
++                "0 0 0 ? * MON#1",
++                "at 00:00, on the first Monday of the month",
++            ),
++            (
++                "0 0 0 13 * FRI",
++                "at 00:00, on day 13 of the month if it is Friday",
++            ),
++            (
++                "0 0 0 25 12 ?",
++                "at 00:00, on day 25 of the month, in December",
++            ),
++            ("0 0 9 * JAN-MAR *", "every day in January–March at 09:00"),
++            ("@daily", "every day at 00:00"),
++            ("@hourly", "every hour"),
++            ("@monthly", "at 00:00, on day 1 of the month"),
++            ("-", "disabled"),
++        ] {
++            assert_eq!(describe(cron).as_deref(), Some(expected), "{cron}");
++        }
++    }
++
++    #[test]
++    fn invalid_expressions_say_nothing() {
++        for cron in [
++            "",
++            "0 0 * * *",
++            "0 0 * * * * *",
++            "60 0 * * * *",
++            "0 0 24 * * *",
++            "0 */0 * * * *",
++            "0 0 0 32 * *",
++            "0 0 0 * 13 *",
++            "0 0 0 * * MONDAY",
++            "0 0 17-9 * * *",
++            "0 0 0 * * 8",
++            "a b c d e f",
++            "0 0 0 * * MON#6",
++            "0 0 , * * *",
++            "@never",
++            "${cron}",
++            "日 0 0 * * *",
++        ] {
++            assert_eq!(describe(cron), None, "{cron}");
++        }
++    }
++}
+diff --git a/crates/ide/src/inlay_hints.rs b/crates/ide/src/inlay_hints.rs
+index 0af9262..c2a5976 100644
+--- a/crates/ide/src/inlay_hints.rs
++++ b/crates/ide/src/inlay_hints.rs
+@@ -1,6 +1,6 @@
+-//! 内嵌提示：`var` 的推断类型、字面量实参对应的形参名。
++//! 内嵌提示：`var` 的推断类型、看不出含义的实参对应的形参名、cron 表达式的含义。
+ 
+-use base_db::{Db, SourceFile};
++use base_db::{Db, ResourceFile, SourceFile};
+ use hir::{class_data, Definition, Semantics};
+ use syntax::{
+     ast::{self, AstNode},
+@@ -15,6 +15,8 @@ pub enum InlayKind {
+     Parameter,
+     /// 跨行的方法链里每一行末尾的类型，例如 `.stream()`**` Stream<String>`**
+     Chain,
++    /// 显示在 cron 表达式后面的含义，例如 `"0 0 * * * *"`**` every hour`**
++    Cron,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -58,10 +60,11 @@ fn type_hint(sema: &Semantics<'_>, file: SourceFile, name: &ast::Name, out: &mut
+     });
+ }
+ 
+-/// 实参是否"看不出含义"：字面量（含负数）、`null`、`true` / `false`。
++/// 实参是否"看不出含义"：字面量（含负数）、`null`、`true` / `false`、`this`、`a + 1` 这类运算
++/// （和 IntelliJ IDEA 默认一样，变量和方法调用的名字本身就说明了含义）。
+ fn is_opaque_argument(arg: &ast::Expr) -> bool {
+     match arg {
+-        ast::Expr::Literal(_) => true,
++        ast::Expr::Literal(_) | ast::Expr::ThisExpr(_) | ast::Expr::BinaryExpr(_) => true,
+         ast::Expr::UnaryExpr(unary) => matches!(unary.operand(), Some(ast::Expr::Literal(_))),
+         _ => false,
+     }
+@@ -94,12 +97,19 @@ fn parameter_hints(
+     let Some(m) = data.methods.get(method.idx as usize) else {
+         return;
+     };
+-    // 只有一个形参的方法（`setName("x")`、`add(1)`）含义通常已经在方法名里了
+-    if m.params.len() < 2 {
++    if m.params.is_empty() {
+         return;
+     }
+     let last = m.params.len() - 1;
+     let names = hir::method_param_names(db, method);
++    if last == 0
++        && names
++            .first()
++            .and_then(|name| name.as_ref())
++            .is_none_or(|name| single_parameter_is_obvious(db, method, &data, name))
++    {
++        return;
++    }
+     for (idx, arg) in args.iter().enumerate() {
+         if !is_opaque_argument(arg) {
+             continue;
+@@ -135,6 +145,109 @@ fn parameter_hints(
+     }
+ }
+ 
++/// 只有一个形参的方法，形参名是不是多余的：`setName("x")`、`add(1)`、`println("x")`。
++/// 排除的范围照 IntelliJ IDEA 的默认黑名单。
++fn single_parameter_is_obvious(
++    db: &dyn Db,
++    method: hir::MethodId,
++    class: &hir::ClassData,
++    param: &str,
++) -> bool {
++    const METHODS: &[&str] = &[
++        "add",
++        "get",
++        "set",
++        "of",
++        "create",
++        "getProperty",
++        "print",
++        "println",
++        "append",
++        "charAt",
++        "indexOf",
++        "contains",
++        "startsWith",
++        "endsWith",
++        "equals",
++        "equal",
++        "valueOf",
++        "asList",
++    ];
++    const PARAMS: &[&str] = &["message", "msg", "format", "key", "value", "name", "obj"];
++    let Some(data) = class.methods.get(method.idx as usize) else {
++        return true;
++    };
++    // `o`、`s`、`e1`：没有信息
++    if param.chars().filter(|c| !c.is_ascii_digit()).count() < 2 || PARAMS.contains(&param) {
++        return true;
++    }
++    if data.is_constructor {
++        return class.name.ends_with("Exception") || class.name.ends_with("Error");
++    }
++    if METHODS.contains(&data.name.as_str())
++        || data.name.to_lowercase().contains(&param.to_lowercase())
++        || matches!(
++            class.binary_name.as_str(),
++            "java/lang/Math" | "org/slf4j/Logger"
++        )
++    {
++        return true;
++    }
++    // 构建器：`.timeout(5)` 返回自己
++    matches!(&hir::method_sig(db, method).ret, hir::Ty::Class(ret, _) if *ret == method.class)
++}
++
++/// cron 表达式后面的含义：`@Scheduled(cron = ...)`、`new CronTrigger(...)`、
++/// `CronExpression.parse(...)`。值写在配置文件里（`${job.cron}`）时按配置里的值算。
++fn cron_hint(
++    db: &dyn Db,
++    sema: &Semantics<'_>,
++    file: SourceFile,
++    expr: &ast::Expr,
++    out: &mut Vec<InlayHint>,
++) {
++    let meaning = ide_db::spring::resolved_text(db, sema, file, expr)
++        .and_then(|text| crate::cron::describe(&text));
++    if let Some(label) = meaning {
++        out.push(InlayHint {
++            offset: expr.syntax().text_range().end(),
++            label,
++            kind: InlayKind::Cron,
++        });
++    }
++}
++
++/// 注解参数是 `@Scheduled` 的 `cron`。
++fn scheduled_cron(arg: &ast::AnnotationArg) -> Option<ast::Expr> {
++    if arg.name_ref()?.text() != "cron" {
++        return None;
++    }
++    let annotation = ast::Annotation::cast(arg.syntax().parent()?.parent()?)?;
++    if annotation.name()?.segments().last()?.as_str() != "Scheduled" {
++        return None;
++    }
++    arg.value_expr()
++}
++
++/// 实参列表的第一个实参是 cron 表达式。只认 Spring 的写法：Quartz 的星期从周日算起，含义不同。
++fn cron_argument(args: &ast::ArgList) -> Option<ast::Expr> {
++    let parent = args.syntax().parent()?;
++    let is_cron = if let Some(call) = ast::MethodCall::cast(parent.clone()) {
++        call.name_ref()?.text() == "parse"
++            && matches!(call.receiver()?, ast::Expr::NameExpr(name)
++                if name.name_ref()?.text() == "CronExpression")
++    } else if let Some(created) = ast::NewExpr::cast(parent) {
++        matches!(created.ty()?, ast::Type::ClassType(ty) if ty.name_ref()?.text() == "CronTrigger")
++    } else {
++        false
++    };
++    if is_cron {
++        args.args().next()
++    } else {
++        None
++    }
++}
++
+ /// 跨多行、至少三个调用的方法链：在每个以换行结束的调用后面显示它的类型。
+ /// 链上的类型都一样（`builder.a().b().c()`）时不显示。
+ fn chain_hints(
+@@ -280,9 +393,19 @@ pub(crate) fn inlay_hints(
+             }
+             SyntaxKind::ARG_LIST => {
+                 if let Some(arg_list) = ast::ArgList::cast(node) {
++                    if let Some(expr) = cron_argument(&arg_list) {
++                        cron_hint(db, &sema, file, &expr, &mut out);
++                        continue;
++                    }
+                     parameter_hints(db, &sema, file, &arg_list, &mut out);
+                 }
+             }
++            SyntaxKind::ANNOTATION_ARG => {
++                if let Some(expr) = ast::AnnotationArg::cast(node).and_then(|a| scheduled_cron(&a))
++                {
++                    cron_hint(db, &sema, file, &expr, &mut out);
++                }
++            }
+             SyntaxKind::METHOD_CALL => {
+                 if let Some(call) = ast::MethodCall::cast(node) {
+                     chain_hints(&sema, file, &call, &mut out);
+@@ -294,3 +417,24 @@ pub(crate) fn inlay_hints(
+     out.sort_by_key(|hint| hint.offset);
+     out
+ }
++
++/// 配置文件里 cron 表达式的含义：`job.cron: "0 0 * * * *"`**` every hour`**。
++/// 六个字段都合法的值不会是别的东西；`@daily`、`-` 这种只有键名里有 `cron` 时才算。
++pub(crate) fn config_hints(resource: &ResourceFile, range: Option<TextRange>) -> Vec<InlayHint> {
++    let mut properties = Vec::new();
++    ide_db::spring::parse_resource(resource, &mut properties);
++    properties
++        .iter()
++        .filter(|p| range.is_none_or(|range| range.intersect(p.key_range).is_some()))
++        .filter_map(|p| {
++            let value = ide_db::spring::scalar(&p.value);
++            let is_cron = value.split_whitespace().count() == 6
++                || p.key.to_ascii_lowercase().contains("cron");
++            Some(InlayHint {
++                label: crate::cron::describe(value).filter(|_| is_cron)?,
++                offset: ide_db::spring::value_end(resource, p.key_range),
++                kind: InlayKind::Cron,
++            })
++        })
++        .collect()
++}
+diff --git a/crates/ide/src/lib.rs b/crates/ide/src/lib.rs
+index ba52ce2..a20340f 100644
+--- a/crates/ide/src/lib.rs
++++ b/crates/ide/src/lib.rs
+@@ -16,6 +16,7 @@ mod change_signature_tests;
+ mod code_lens;
+ mod config_binding;
+ mod config_file;
++mod cron;
+ mod doc_comment;
+ mod endpoints;
+ mod event_markers;
+@@ -1209,9 +1210,12 @@ impl Analysis {
+         range: Option<TextRange>,
+     ) -> Cancellable<Vec<InlayHint>> {
+         self.with_db(|db| {
+-            Self::file(db, file_id)
+-                .map(|file| inlay_hints::inlay_hints(db, file, range))
+-                .unwrap_or_default()
++            match Self::config_file(db, file_id) {
++                Some(r) => inlay_hints::config_hints(&r, range),
++                None => Self::file(db, file_id)
++                    .map(|file| inlay_hints::inlay_hints(db, file, range))
++                    .unwrap_or_default(),
++            }
+         })
+     }
+ 
+diff --git a/crates/ide/src/tests.rs b/crates/ide/src/tests.rs
+index ad97ffd..4c54c0d 100644
+--- a/crates/ide/src/tests.rs
++++ b/crates/ide/src/tests.rs
+@@ -3183,6 +3183,36 @@ class Main {
+     );
+ }
+ 
++#[test]
++fn inlay_hints_for_unclear_arguments() {
++    let fx = fixture(
++        r#"
++class Main {
++    Main(int capacity) {}
++    static void pause(long millis) {}
++    static void send(Object target, int attempts) {}
++    void setTitle(String title) {}
++    void add(int element) {}
++    void check(int n) {}
++    Main timeout(int seconds) { return this; }
++    void f(int count) {
++        pause(100);
++        pause(count);
++        send(this, count + 1);
++        new Main(16);
++        setTitle("x");
++        add(1);
++        check(1);
++        timeout(5);
++    }
++}
++"#,
++    );
++    let hints = crate::inlay_hints::inlay_hints(&fx.db, fx.file().source, None);
++    let labels: Vec<&str> = hints.iter().map(|hint| hint.label.as_str()).collect();
++    assert_eq!(labels, ["millis:", "target:", "attempts:", "capacity:"]);
++}
++
+ #[test]
+ fn inlay_hints_for_var_try_resources() {
+     let fx = fixture(
+diff --git a/crates/ide-db/src/spring.rs b/crates/ide-db/src/spring.rs
+index 4dd9402..548ad6a 100644
+--- a/crates/ide-db/src/spring.rs
++++ b/crates/ide-db/src/spring.rs
+@@ -473,6 +473,20 @@ pub fn config_placeholders(name: &str, text: &str) -> Vec<Placeholder> {
+     out
+ }
+ 
++/// 键所在的那一行里值结束的位置（不算行尾的空白和注释）。
++pub fn value_end(resource: &ResourceFile, key: TextRange) -> TextSize {
++    let start = usize::from(key.end());
++    let text: &str = &resource.text;
++    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
++    let line = text[line_start..].lines().next().unwrap_or("");
++    let line = if resource.name.ends_with(".properties") {
++        line
++    } else {
++        strip_yaml_comment(line)
++    };
++    TextSize::from((line_start + line.trim_end().len()).max(start) as u32)
++}
++
+ /// 去掉 YAML 行尾的注释：引号外、前面有空白的 `#` 开始。
+ fn strip_yaml_comment(line: &str) -> &str {
+     let mut quote = None;
+@@ -652,6 +666,69 @@ fn constant_text(
+     }
+ }
+ 
++/// 注解或方法参数里字符串的实际值：常量先求值，再把 `${key}` 换成配置文件里的值
++/// （没有时用默认值；几个 profile 都写了时用不带 profile 的那份）。换不出来时返回 `None`。
++pub fn resolved_text(
++    db: &dyn Db,
++    sema: &hir::Semantics<'_>,
++    file: base_db::SourceFile,
++    expr: &ast::Expr,
++) -> Option<String> {
++    let text = constant_text(db, sema, file, expr)?;
++    if !text.contains("${") {
++        return Some(text);
++    }
++    let module = workspace_module(db, file)?;
++    resolve_placeholders(db, module, &text, 0)
++}
++
++fn resolve_placeholders(
++    db: &dyn Db,
++    module: Option<ModuleId>,
++    text: &str,
++    depth: u32,
++) -> Option<String> {
++    let Some(start) = text.find("${") else {
++        return Some(text.to_owned());
++    };
++    // 配置项互相引用成环时停下
++    if depth > 8 {
++        return None;
++    }
++    let mut level = 0;
++    let end = text[start..].char_indices().find_map(|(i, c)| {
++        match c {
++            '{' => level += 1,
++            '}' => level -= 1,
++            _ => {}
++        }
++        (c == '}' && level == 0).then_some(start + i)
++    })?;
++    let inner = &text[start + 2..end];
++    let (key, default) = match inner.split_once(':') {
++        Some((key, default)) => (key, Some(default)),
++        None => (inner, None),
++    };
++    let mut found = matching_properties(db, module, key.trim());
++    found.sort_by_key(|p| p.file_name.contains('-'));
++    let value = match found.first() {
++        Some(property) => scalar(&property.value).to_owned(),
++        None => default?.to_owned(),
++    };
++    let value = resolve_placeholders(db, module, &value, depth + 1)?;
++    let rest = resolve_placeholders(db, module, &text[end + 1..], depth + 1)?;
++    Some(format!("{}{value}{rest}", &text[..start]))
++}
++
++/// YAML 标量去掉引号。
++pub fn scalar(value: &str) -> &str {
++    let value = value.trim();
++    ['"', '\'']
++        .iter()
++        .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
++        .unwrap_or(value)
++}
++
+ /// 键来自常量的引用：`@Value(KEY_PLACEHOLDER)`、`@Value("${" + KEY + "}")`、
+ /// `env.getProperty(KEY)`。范围是整个表达式。[`property_use`] 按字面量认，这些它看不到。
+ pub fn constant_uses(
+diff --git a/crates/java-analyzer/src/handlers.rs b/crates/java-analyzer/src/handlers.rs
+index 4eaa247..e9fbf7b 100644
+--- a/crates/java-analyzer/src/handlers.rs
++++ b/crates/java-analyzer/src/handlers.rs
+@@ -1222,11 +1222,13 @@ pub fn inlay_hint(
+             .into_iter()
+             .map(|hint| {
+                 let is_param = hint.kind == ide::InlayKind::Parameter;
+-                let is_chain = hint.kind == ide::InlayKind::Chain;
++                let is_cron = hint.kind == ide::InlayKind::Cron;
++                let is_spaced = is_cron || hint.kind == ide::InlayKind::Chain;
+                 lsp::InlayHint {
+                     position: doc.position(hint.offset),
+                     label: lsp::InlayHintLabel::String(hint.label),
+-                    kind: Some(if is_param {
++                    // cron 的含义既不是类型也不是形参名
++                    kind: (!is_cron).then_some(if is_param {
+                         lsp::InlayHintKind::PARAMETER
+                     } else {
+                         lsp::InlayHintKind::TYPE
+@@ -1234,7 +1236,7 @@ pub fn inlay_hint(
+                     text_edits: None,
+                     tooltip: None,
+                     // 类型提示紧贴名字，方法链的类型和代码隔开，形参名提示后面留一个空格
+-                    padding_left: Some(is_chain),
++                    padding_left: Some(is_spaced),
+                     padding_right: Some(is_param),
+                     data: None,
+                 }
+diff --git a/evals/scenarios/hints/cron_expressions.java b/evals/scenarios/hints/cron_expressions.java
+new file mode 100644
+index 0000000..56ba048
+--- /dev/null
++++ b/evals/scenarios/hints/cron_expressions.java
+@@ -0,0 +1,65 @@
++//- /app/Jobs.java
++package app;
++
++import org.springframework.scheduling.annotation.Scheduled;
++import org.springframework.scheduling.support.*;
++
++class Jobs {
++    static final String NIGHTLY = "0 30 2 * * *";
++
++    @Scheduled(cron = "0 0 * * * *"/*@literal*/)
++    void hourly() {}
++
++    @Scheduled(cron = NIGHTLY/*@constant*/)
++    void nightly() {}
++
++    @Scheduled(cron = "${job.cron}"/*@config*/)
++    void configured() {}
++
++    @Scheduled(cron = "${job.missing:0 */5 * * * *}"/*@default*/)
++    void defaulted() {}
++
++    Object trigger() {
++        return new CronTrigger("0 0 9 * * MON-FRI"/*@trigger*/);
++    }
++
++    Object parsed() {
++        return CronExpression.parse("@daily"/*@parsed*/);
++    }
++}
++
++//- /org/springframework/scheduling/annotation/Scheduled.java
++package org.springframework.scheduling.annotation;
++
++public @interface Scheduled {
++    String cron() default "";
++}
++
++//- /org/springframework/scheduling/support/CronTrigger.java
++package org.springframework.scheduling.support;
++
++public class CronTrigger {
++    public CronTrigger(String expression) {}
++}
++
++//- /org/springframework/scheduling/support/CronExpression.java
++package org.springframework.scheduling.support;
++
++public class CronExpression {
++    public static CronExpression parse(String expression) { return null; }
++}
++
++//- /app/src/main/resources/application-sit.yml
++job:
++  cron: '0 * * * * *'
++
++//- /app/src/main/resources/application.yml
++job:
++  cron: '0 0 0 1 * *'
++
++//? hint literal "every hour"
++//? hint constant "every day at 02:30"
++//? hint config "at 00:00, on day 1 of the month"
++//? hint default "every 5 minutes"
++//? hint trigger "at 09:00, Monday–Friday"
++//? hint parsed "every day at 00:00"
+diff --git a/evals/scenarios/hints/cron_in_config_files.java b/evals/scenarios/hints/cron_in_config_files.java
+new file mode 100644
+index 0000000..fb373de
+--- /dev/null
++++ b/evals/scenarios/hints/cron_in_config_files.java
+@@ -0,0 +1,19 @@
++//- /app/Main.java
++package app;
++
++class Main {}
++
++//- /app/src/main/resources/application.yml
++job:
++  quoted: '0 0 * * * *'/*@quoted*/
++  plain-cron: 0 30 2 * * MON-FRI/*@plain*/   # nightly
++  macro-cron: "@daily"/*@macro*/
++  text: one two three four five six
++
++//- /app/src/main/resources/application-sit.properties
++job.cron=0 */5 * * * */*@properties*/
++
++//? hint quoted "every hour"
++//? hint plain "at 02:30, Monday–Friday"
++//? hint macro "every day at 00:00"
++//? hint properties "every 5 minutes"

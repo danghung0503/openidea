@@ -5198,6 +5198,23 @@ impl LspManager {
     }
 
     pub async fn inlay_hints(&self, doc: DocId, range: Range) -> IdeResult<Vec<InlayHint>> {
+        let snap = self.snapshot(doc)?;
+        if !self.java_analyzer_reads_configuration(&snap.path) {
+            return self.document_inlay_hints(doc, range).await;
+        }
+        let (own, configuration) =
+            tokio::join!(self.document_inlay_hints(doc, range), self.configuration_inlay_hints(&snap, range));
+        // The file's own server may offer none (yaml-language-server) or not be there.
+        let mut hints = match own {
+            Err(e) if !matches!(e.kind, ErrorKind::NotFound | ErrorKind::Unavailable) => return Err(e),
+            own => own.unwrap_or_default(),
+        };
+        hints.extend(configuration);
+        hints.sort_by_key(|h| h.position);
+        Ok(hints)
+    }
+
+    async fn document_inlay_hints(&self, doc: DocId, range: Range) -> IdeResult<Vec<InlayHint>> {
         let (snap, targets) = self.doc_targets(doc, "inlay hints", |c| c.has("inlayHintProvider")).await?;
         let angular = angular::serves_inlay_hints(snap.language.as_str(), snap.text.as_str());
         let requests = targets.iter().filter(|t| angular || t.server.name != angular::SERVER).map(|t| {
