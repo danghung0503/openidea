@@ -1,0 +1,818 @@
+diff --git a/crates/ide/src/config_binding.rs b/crates/ide/src/config_binding.rs
+new file mode 100644
+index 0000000..80438f3
+--- /dev/null
++++ b/crates/ide/src/config_binding.rs
+@@ -0,0 +1,104 @@
++//! 从 `@ConfigurationProperties` 的 Java 一侧到配置文件：绑定的字段 / 记录组件的引用里
++//! 列出给它赋值的配置键，注解里的前缀跳到配置文件里的那一组。
++
++use base_db::{Db, FileKind, ModuleId, SourceFile};
++use hir::Definition;
++use ide_db::spring;
++use ide_db::spring_metadata::{to_dashed, MetadataSet};
++use syntax::{
++    ast::{self, AstNode},
++    SyntaxKind, TextRange, TextSize,
++};
++
++use crate::config_file::config_target;
++use crate::navigation::NavigationTarget;
++use crate::references::{AccessKind, ReferenceItem, UsageKind};
++use crate::RangeInfo;
++
++fn module_of(db: &dyn Db, file: SourceFile) -> Option<ModuleId> {
++    match base_db::file_entry(db, file.file_id(db))?.kind {
++        FileKind::Workspace { module, .. } => module,
++        FileKind::Library { .. } => None,
++    }
++}
++
++/// `def` 是 `@ConfigurationProperties` 绑定的字段（记录组件）时，给它赋值的配置键：
++/// 配置文件绑定时写入它，所以算写访问。
++pub(crate) fn references(db: &dyn Db, def: &Definition) -> Vec<ReferenceItem> {
++    let Definition::Field(field) = def else {
++        return Vec::new();
++    };
++    let Some(data) = hir::class_data(db, field.class).filter(|data| data.is_source) else {
++        return Vec::new();
++    };
++    let Some(info) = data.fields.get(field.idx as usize) else {
++        return Vec::new();
++    };
++    if info.flags.is_static() || info.is_enum_constant() {
++        return Vec::new();
++    }
++    let Some(source) = def.source(db) else {
++        return Vec::new();
++    };
++    let name = to_dashed(&info.name);
++    let set = MetadataSet::load(db, hir::Platform::of_class(db, field.class));
++    let mut out: Vec<ReferenceItem> = Vec::new();
++    for group in set.groups() {
++        // 同一个类可以绑定到好几个前缀；字段可能是从父类继承来的
++        let Some(class) = group.class else { continue };
++        if class != field.class && !hir::all_supers(db, class).contains(&field.class) {
++            continue;
++        }
++        let key = if group.name.is_empty() {
++            name.clone()
++        } else {
++            format!("{}.{name}", group.name)
++        };
++        out.extend(
++            spring::key_locations(db, module_of(db, source.file), &key)
++                .into_iter()
++                .map(|(resource, range)| ReferenceItem {
++                    file_id: resource.file_id,
++                    range,
++                    access: AccessKind::Write,
++                    kind: UsageKind::Unknown,
++                    is_write: true,
++                    is_declaration: false,
++                }),
++        );
++    }
++    out.sort_by_key(|item| (item.file_id, item.range.start()));
++    out.dedup_by_key(|item| (item.file_id, item.range));
++    out
++}
++
++/// `@ConfigurationProperties("app.mail")` 的前缀：跳到配置文件里的 `app.mail`。
++pub(crate) fn goto_prefix(
++    db: &dyn Db,
++    file: SourceFile,
++    offset: TextSize,
++) -> Option<RangeInfo<Vec<NavigationTarget>>> {
++    let token = base_db::parse(db, file)
++        .syntax_node()
++        .token_at_offset(offset)
++        .find(|t| t.kind() == SyntaxKind::STRING_LITERAL)?;
++    let arg = ast::AnnotationArg::cast(token.parent()?.parent()?)?;
++    if !arg
++        .name_ref()
++        .is_none_or(|n| matches!(n.text().as_str(), "value" | "prefix"))
++    {
++        return None;
++    }
++    let annotation = ast::Annotation::cast(arg.syntax().parent()?.parent()?)?;
++    if annotation.name()?.segments().last()?.as_str() != "ConfigurationProperties" {
++        return None;
++    }
++    let prefix = token.text().trim_matches('"');
++    let info: Vec<NavigationTarget> = spring::key_locations(db, module_of(db, file), prefix)
++        .into_iter()
++        .map(|(resource, range)| config_target(resource.file_id, range, prefix))
++        .collect();
++    let start = token.text_range().start() + TextSize::from(1);
++    let range = TextRange::at(start, TextSize::of(prefix));
++    (!info.is_empty()).then_some(RangeInfo { range, info })
++}
+diff --git a/crates/ide/src/config_file.rs b/crates/ide/src/config_file.rs
+index 26da83d..a9eb70e 100644
+--- a/crates/ide/src/config_file.rs
++++ b/crates/ide/src/config_file.rs
+@@ -221,7 +221,7 @@ fn placeholder_definition(
+ }
+ 
+ /// 配置键的声明，或者读它的一处（Java 或配置文件里），作为跳转目标。
+-fn config_target(file_id: FileId, range: TextRange, key: &str) -> NavigationTarget {
++pub(crate) fn config_target(file_id: FileId, range: TextRange, key: &str) -> NavigationTarget {
+     NavigationTarget {
+         file: NavFile::Source(file_id),
+         full_range: range,
+diff --git a/crates/ide/src/lib.rs b/crates/ide/src/lib.rs
+index 5faaa37..ba52ce2 100644
+--- a/crates/ide/src/lib.rs
++++ b/crates/ide/src/lib.rs
+@@ -14,6 +14,7 @@ mod change_signature;
+ #[cfg(test)]
+ mod change_signature_tests;
+ mod code_lens;
++mod config_binding;
+ mod config_file;
+ mod doc_comment;
+ mod endpoints;
+@@ -789,7 +790,9 @@ impl Analysis {
+     ) -> Cancellable<Option<Vec<ReferenceItem>>> {
+         self.with_db(|db| match Self::config_file(db, position.file_id) {
+             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
+-            None => references::find_all_refs(db, position, include_declaration),
++            None => {
++                references::find_all_refs_with_config(db, position, include_declaration)
++            }
+         })
+     }
+ 
+diff --git a/crates/ide/src/navigation.rs b/crates/ide/src/navigation.rs
+index 086a37f..9347086 100644
+--- a/crates/ide/src/navigation.rs
++++ b/crates/ide/src/navigation.rs
+@@ -336,6 +336,9 @@ pub(crate) fn goto_definition(
+             info: targets,
+         });
+     }
++    if let Some(found) = crate::config_binding::goto_prefix(db, file, position.offset) {
++        return Some(found);
++    }
+     // HTTP 客户端方法的声明（名字或映射注解里的路径）：跳到匹配的服务端控制器方法
+     if let Some((range, targets)) = crate::endpoints::goto_server(db, file, position.offset) {
+         return Some(RangeInfo {
+diff --git a/crates/ide/src/references.rs b/crates/ide/src/references.rs
+index 0446d89..ed47bd6 100644
+--- a/crates/ide/src/references.rs
++++ b/crates/ide/src/references.rs
+@@ -158,6 +158,19 @@ pub(crate) fn find_all_refs(
+     Some(references_of(db, &def, include_declaration))
+ }
+ 
++/// 编辑器里的查引用：Java 引用，加上给 `@ConfigurationProperties` 字段赋值的配置键。
++/// 重构只处理 Java 引用，用 [`find_all_refs`]。
++pub(crate) fn find_all_refs_with_config(
++    db: &dyn Db,
++    position: FilePosition,
++    include_declaration: bool,
++) -> Option<Vec<ReferenceItem>> {
++    let def = target_at(db, position)?;
++    let mut res = references_of(db, &def, include_declaration);
++    res.extend(crate::config_binding::references(db, &def));
++    Some(res)
++}
++
+ /// 语义查找用法（#181）：与 [`find_all_refs`] 相同，但带上访问方式和用法种类，
+ /// `scope` 可以排除打开的依赖库源码。
+ pub(crate) fn find_usages(
+@@ -168,6 +181,7 @@ pub(crate) fn find_usages(
+ ) -> Option<FindUsages> {
+     let def = target_at(db, position)?;
+     let mut usages = references_of(db, &def, include_declaration);
++    usages.extend(crate::config_binding::references(db, &def));
+     if scope == UsagesScope::Sources {
+         let files = workspace(db).files(db);
+         usages.retain(|item| {
+diff --git a/crates/ide/src/spring_config.rs b/crates/ide/src/spring_config.rs
+index e7ce89e..323cdb0 100644
+--- a/crates/ide/src/spring_config.rs
++++ b/crates/ide/src/spring_config.rs
+@@ -14,7 +14,7 @@ use ide_db::spring::{self, PropertyUse};
+ use ide_db::spring_metadata::{GroupMeta, KeyMatch, MetadataSet, PropertyDecl, PropertyMeta};
+ use syntax::{
+     ast::{self, AstNode},
+-    SyntaxKind, SyntaxToken, TextRange,
++    SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
+ };
+ 
+ /// 一个文件的全部 Spring 配置关联。配置文件返回 `keys`，Java 文件返回 `uses`。
+@@ -56,7 +56,7 @@ pub struct ConfigUse {
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub enum ConfigUseKind {
+-    /// `@Value("${key}")`
++    /// `@Value("${key}")`，以及别的注解里的 `${key}`
+     Value,
+     /// `environment.getProperty("key")`
+     Environment,
+@@ -345,7 +345,7 @@ fn workspace_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
+ #[salsa::tracked]
+ fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>> {
+     let text = file.text(db);
+-    if !text.contains("Value") && !text.contains("Property") {
++    if !spring::may_use_properties(text) {
+         return Arc::new(Vec::new());
+     }
+     let file_id = file.file_id(db);
+@@ -359,7 +359,7 @@ fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>>
+     {
+         // 接收者的类型推断放到键匹配之后再做
+         match spring::property_use(&token, |_| true) {
+-            Some(PropertyUse::Value(list)) => {
++            Some(PropertyUse::Value(list) | PropertyUse::Placeholders(list)) => {
+                 let label = site_label(&token);
+                 out.extend(list.into_iter().map(|placeholder| ConfigUseSite {
+                     file_id,
+@@ -400,6 +400,19 @@ fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>>
+             Some(PropertyUse::Condition(..)) | None => {}
+         }
+     }
++    for found in spring::constant_uses(db, &sema, file) {
++        let label = match root.covering_element(found.key_range) {
++            syntax::NodeOrToken::Node(node) => label_of(&node),
++            syntax::NodeOrToken::Token(token) => site_label(&token),
++        };
++        out.push(ConfigUseSite {
++            file_id,
++            key: found.key,
++            range: found.key_range,
++            kind: ConfigUseKind::Value,
++            label,
++        });
++    }
+     Arc::new(out)
+ }
+ 
+@@ -417,9 +430,13 @@ pub(crate) fn workspace_property_uses(db: &dyn Db) -> Arc<Vec<ConfigUseSite>> {
+ 
+ /// 引用所在的类名 + 成员名（`SmsService.apiKey`），供客户端显示。
+ fn site_label(token: &SyntaxToken) -> String {
++    token.parent().map(|n| label_of(&n)).unwrap_or_default()
++}
++
++fn label_of(node: &SyntaxNode) -> String {
+     let mut owner = None;
+     let mut member = None;
+-    let mut node = token.parent();
++    let mut node = Some(node.clone());
+     while let Some(current) = node {
+         match current.kind() {
+             SyntaxKind::METHOD_DECL if member.is_none() => {
+diff --git a/crates/ide-db/src/spring.rs b/crates/ide-db/src/spring.rs
+index eeddf3b..4dd9402 100644
+--- a/crates/ide-db/src/spring.rs
++++ b/crates/ide-db/src/spring.rs
+@@ -499,6 +499,10 @@ fn strip_yaml_comment(line: &str) -> &str {
+ pub enum PropertyUse {
+     /// `@Value`：里面的 `${...}`
+     Value(Vec<Placeholder>),
++    /// 别的地方写在字符串里的 `${...}`：任意注解的参数（`@Scheduled(cron = "${key}")`、
++    /// `@KafkaListener(topics = {"${key}"})`、嵌套的 `@BackOff`），以及 `resolvePlaceholders("...")`。
++    /// 注解未必是 Spring 的，所以只用来跳转和查引用，键不存在时不报
++    Placeholders(Vec<Placeholder>),
+     /// `getProperty("key")`：键的范围（引号里面）
+     Lookup(Placeholder),
+     /// `@ConditionalOnProperty`：键是拼上 `prefix` 之后的完整键，范围是这个名字（引号里面）。
+@@ -506,9 +510,27 @@ pub enum PropertyUse {
+     Condition(Placeholder, ast::Annotation),
+ }
+ 
+-/// Spring Boot 的 `@ConditionalOnProperty`（二进制名）。
+-const CONDITIONAL_ON_PROPERTY: &str =
+-    "org/springframework/boot/autoconfigure/condition/ConditionalOnProperty";
++/// Spring Boot 按配置项决定的条件注解（二进制名）：键的写法都一样。
++const CONDITIONAL_ON_PROPERTY: [&str; 2] = [
++    "org/springframework/boot/autoconfigure/condition/ConditionalOnProperty",
++    "org/springframework/boot/autoconfigure/condition/ConditionalOnBooleanProperty",
++];
++
++/// 第一个实参是配置键的方法。
++fn is_property_lookup(name: &str) -> bool {
++    matches!(
++        name,
++        "getProperty" | "getRequiredProperty" | "containsProperty"
++    )
++}
++
++/// 源码里可能有配置引用：先用文本筛掉绝大多数文件，不必解析。
++/// 键全部来自常量的注解（`@Scheduled(cron = Crons.NIGHTLY)`）里没有 `${`，按注解名认。
++pub fn may_use_properties(text: &str) -> bool {
++    ["${", "Value", "Property", "@Scheduled", "Listener"]
++        .iter()
++        .any(|word| text.contains(word))
++}
+ 
+ pub fn property_use(
+     literal: &SyntaxToken,
+@@ -527,21 +549,29 @@ pub fn property_use(
+         .filter(|arg| arg.name_ref().is_none_or(|n| n.text() == "value"))
+         .and_then(|arg| arg.syntax().parent()?.parent())
+         .and_then(ast::Annotation::cast);
+-    if let Some(annotation) = annotation {
+-        let name = annotation.name()?.segments().last()?.to_string();
+-        if name != "Value" {
+-            return None;
+-        }
++    if annotation.is_some_and(|a| {
++        a.name()
++            .and_then(|n| n.segments().last().map(|s| s.as_str() == "Value"))
++            .unwrap_or(false)
++    }) {
+         return Some(PropertyUse::Value(placeholders(literal)));
+     }
++    if in_annotation_argument(&expr) {
++        let list = closed_placeholders(literal);
++        return (!list.is_empty()).then_some(PropertyUse::Placeholders(list));
++    }
+     // `env.getProperty("key", ...)`
+     if parent.kind() == SyntaxKind::ARG_LIST && parent.children().next().as_ref() == Some(&expr) {
+         let call = ast::MethodCall::cast(parent.parent()?)?;
+         let name = call.name_ref()?.text();
+-        if !matches!(
++        if matches!(
+             name.as_str(),
+-            "getProperty" | "getRequiredProperty" | "containsProperty"
++            "resolvePlaceholders" | "resolveRequiredPlaceholders"
+         ) {
++            let list = closed_placeholders(literal);
++            return (!list.is_empty()).then_some(PropertyUse::Placeholders(list));
++        }
++        if !is_property_lookup(name.as_str()) {
+             return None;
+         }
+         if !call.receiver().is_some_and(|r| receiver_is_environment(&r)) {
+@@ -560,6 +590,233 @@ pub fn property_use(
+     None
+ }
+ 
++/// 表达式在注解的参数里：直接写、在数组里、或者是字符串拼接的一部分。
++fn in_annotation_argument(expr: &syntax::SyntaxNode) -> bool {
++    expr.ancestors()
++        .skip(1)
++        .find(|n| {
++            !matches!(
++                n.kind(),
++                SyntaxKind::ARRAY_INITIALIZER | SyntaxKind::BINARY_EXPR | SyntaxKind::PAREN_EXPR
++            )
++        })
++        .is_some_and(|n| n.kind() == SyntaxKind::ANNOTATION_ARG)
++}
++
++/// 键在字面量里写完整了的占位符：`"${" + KEY + "}"` 的片段不算。
++fn closed_placeholders(literal: &SyntaxToken) -> Vec<Placeholder> {
++    let text = literal.text();
++    let base = usize::from(literal.text_range().start());
++    placeholders(literal)
++        .into_iter()
++        .filter(|p| {
++            !p.key.is_empty()
++                && text[usize::from(p.key_range.end()) - base..].starts_with([':', '}'])
++        })
++        .collect()
++}
++
++/// 编译期字符串常量的值：字面量、常量字段，以及它们的拼接。
++fn constant_text(
++    db: &dyn Db,
++    sema: &hir::Semantics<'_>,
++    file: base_db::SourceFile,
++    expr: &ast::Expr,
++) -> Option<String> {
++    match expr {
++        ast::Expr::Literal(literal) => Some(literal_content(&literal.token()?)?.0.to_owned()),
++        ast::Expr::ParenExpr(paren) => constant_text(db, sema, file, &paren.expr()?),
++        ast::Expr::BinaryExpr(binary) if binary.op_kind() == Some(SyntaxKind::PLUS) => {
++            let mut text = constant_text(db, sema, file, &binary.lhs()?)?;
++            text.push_str(&constant_text(db, sema, file, &binary.rhs()?)?);
++            Some(text)
++        }
++        ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_) => {
++            let name = match expr {
++                ast::Expr::NameExpr(name) => name.name_ref()?,
++                ast::Expr::FieldAccess(access) => access.name_ref()?,
++                _ => return None,
++            };
++            let hir::Definition::Field(field) = sema.classify_name_ref(file, &name)? else {
++                return None;
++            };
++            if hir::field_certainly_not_constant(db, field) {
++                return None;
++            }
++            match hir::field_constant(db, field)? {
++                hir::Constant::Str(text) => Some(text),
++                _ => None,
++            }
++        }
++        _ => None,
++    }
++}
++
++/// 键来自常量的引用：`@Value(KEY_PLACEHOLDER)`、`@Value("${" + KEY + "}")`、
++/// `env.getProperty(KEY)`。范围是整个表达式。[`property_use`] 按字面量认，这些它看不到。
++pub fn constant_uses(
++    db: &dyn Db,
++    sema: &hir::Semantics<'_>,
++    file: base_db::SourceFile,
++) -> Vec<Placeholder> {
++    let mut out = Vec::new();
++    for node in base_db::parse(db, file).syntax_node().descendants() {
++        if let Some(value) = ast::AnnotationArg::cast(node.clone()).and_then(|a| a.value_expr()) {
++            let values = match value {
++                ast::Expr::ArrayInitializer(array) => array.exprs().collect(),
++                value => vec![value],
++            };
++            for value in values {
++                if !matches!(
++                    value,
++                    ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_) | ast::Expr::BinaryExpr(_)
++                ) {
++                    continue;
++                }
++                let Some(text) = constant_text(db, sema, file, &value) else {
++                    continue;
++                };
++                // 前面加 `=`：`#{...}` 开头的 SpEL 不是注释
++                // 字面量里写完整了的键已经按字面量认过
++                let written: Vec<String> = value
++                    .syntax()
++                    .descendants_with_tokens()
++                    .filter_map(|e| e.into_token())
++                    .filter(|t| t.kind() == SyntaxKind::STRING_LITERAL)
++                    .flat_map(|t| closed_placeholders(&t))
++                    .map(|p| p.key)
++                    .collect();
++                for placeholder in config_placeholders(".properties", &format!("={text}")) {
++                    if !written.contains(&placeholder.key) {
++                        out.push(Placeholder {
++                            key_range: value.syntax().text_range(),
++                            ..placeholder
++                        });
++                    }
++                }
++            }
++        } else if let Some(call) = ast::MethodCall::cast(node) {
++            if !call
++                .name_ref()
++                .is_some_and(|n| is_property_lookup(n.text().as_str()))
++            {
++                continue;
++            }
++            let Some(arg) = call.arg_list().and_then(|list| list.args().next()) else {
++                continue;
++            };
++            if matches!(arg, ast::Expr::Literal(_))
++                || !call
++                    .receiver()
++                    .is_some_and(|r| is_environment(db, sema, file, &r))
++            {
++                continue;
++            }
++            if let Some(key) = constant_text(db, sema, file, &arg).filter(|k| !k.is_empty()) {
++                out.push(Placeholder {
++                    key,
++                    key_range: arg.syntax().text_range(),
++                    has_default: true,
++                });
++            }
++        }
++    }
++    out
++}
++
++/// 字符串常量字段的初值里写的键：`KEY = "app.name"` 或 `CRON = "${app.cron}"`。
++/// 整个字面量当键时要求有 `.` 而且配置里真有它，免得把普通字符串当成键。
++fn constant_field_key(
++    db: &dyn Db,
++    file: base_db::SourceFile,
++    offset: TextSize,
++) -> Option<(Placeholder, Option<ModuleId>)> {
++    let root = base_db::parse(db, file).syntax_node();
++    let token = root
++        .token_at_offset(offset)
++        .find(|t| t.kind() == SyntaxKind::STRING_LITERAL)?;
++    let declarator = token
++        .parent()?
++        .parent()
++        .and_then(ast::VariableDeclarator::cast)?;
++    let field = ast::FieldDecl::cast(declarator.syntax().parent()?)?;
++    let in_interface = field
++        .syntax()
++        .ancestors()
++        .find_map(ast::TypeDecl::cast)
++        .is_some_and(|d| d.syntax().kind() == SyntaxKind::INTERFACE_DECL);
++    let is_final = field.modifier_list().is_some_and(|m| {
++        m.syntax()
++            .children_with_tokens()
++            .any(|e| e.kind() == SyntaxKind::FINAL_KW)
++    });
++    if !is_final && !in_interface {
++        return None;
++    }
++    let module = workspace_module(db, file)?;
++    if let Some(found) = closed_placeholders(&token)
++        .into_iter()
++        .find(|p| p.key_range.contains_inclusive(offset))
++    {
++        return Some((found, module));
++    }
++    let (key, key_range) = literal_content(&token)?;
++    if !key.contains('.') || matching_properties(db, module, key).is_empty() {
++        return None;
++    }
++    let found = Placeholder {
++        key: key.to_owned(),
++        key_range,
++        has_default: true,
++    };
++    Some((found, module))
++}
++
++/// `key` 在模块能看到的配置文件里的位置（宽松绑定）。和 [`matching_properties`] 不同，
++/// YAML 里只有子键的外层键也算；`.properties` 里没有外层键，落到它下面的第一项。
++pub fn key_locations(
++    db: &dyn Db,
++    module: Option<ModuleId>,
++    key: &str,
++) -> Vec<(ResourceFile, TextRange)> {
++    let wanted = canonical(key);
++    if wanted.is_empty() {
++        return Vec::new();
++    }
++    let mut out = Vec::new();
++    for resource in visible_resources(db, module) {
++        let keys: Vec<(String, TextRange)> = if resource.name.ends_with(".properties") {
++            let mut keys = Vec::new();
++            parse_properties(&resource.text, &mut |key, _, range| {
++                keys.push((canonical(&key), range));
++            });
++            keys
++        } else {
++            yaml_keys(&resource.text)
++                .into_iter()
++                .map(|(key, range)| (canonical(&key), range))
++                .collect()
++        };
++        let before = out.len();
++        out.extend(
++            keys.iter()
++                .filter(|(key, _)| *key == wanted)
++                .map(|(_, range)| (resource.clone(), *range)),
++        );
++        if out.len() == before {
++            out.extend(
++                keys.iter()
++                    .find(|(key, _)| {
++                        key.strip_prefix(&wanted)
++                            .is_some_and(|rest| rest.starts_with(['.', '[']))
++                    })
++                    .map(|(_, range)| (resource.clone(), *range)),
++            );
++        }
++    }
++    out
++}
++
+ /// `@ConditionalOnProperty(name = "a")`、`(value = {"a", "b"})`、`("a")` 里的一个名字，
+ /// 按 Spring Boot 的 `OnPropertyCondition` 拼上 `prefix`（去掉首尾空白，非空且不以 `.` 结尾时补 `.`）。
+ /// `prefix` 不是字面量、或者字面量里有转义时不认，免得拼出错的键。
+@@ -577,7 +834,10 @@ fn condition_key(literal: &SyntaxToken, parent: &syntax::SyntaxNode) -> Option<P
+         return None;
+     }
+     let annotation = ast::Annotation::cast(arg.syntax().parent()?.parent()?)?;
+-    if annotation.name()?.segments().last()?.as_str() != "ConditionalOnProperty" {
++    if !matches!(
++        annotation.name()?.segments().last()?.as_str(),
++        "ConditionalOnProperty" | "ConditionalOnBooleanProperty"
++    ) {
+         return None;
+     }
+     let (name, name_range) = literal_content(literal)?;
+@@ -642,7 +902,7 @@ fn literal_content(literal: &SyntaxToken) -> Option<(&str, TextRange)> {
+     Some((inner, range(start, start + inner.len())))
+ }
+ 
+-/// 注解是 Spring Boot 的 `@ConditionalOnProperty`（按导入解析，不只看简单名）。
++/// 注解是 Spring Boot 的 `@ConditionalOnProperty` / `@ConditionalOnBooleanProperty`（按导入解析，不只看简单名）。
+ pub fn is_conditional_on_property(
+     db: &dyn Db,
+     sema: &hir::Semantics<'_>,
+@@ -655,7 +915,7 @@ pub fn is_conditional_on_property(
+     let scope = sema.type_scope(file, annotation.syntax());
+     matches!(
+         hir::resolve_type_path(db, &scope, &name.segments()),
+-        Some(hir::TypeNs::Class(class)) if class.binary_name(db) == CONDITIONAL_ON_PROPERTY
++        Some(hir::TypeNs::Class(class)) if CONDITIONAL_ON_PROPERTY.iter().any(|name| class.binary_name(db) == *name)
+     )
+ }
+ 
+@@ -693,7 +953,7 @@ pub fn property_reference_at(
+     file: base_db::SourceFile,
+     offset: TextSize,
+ ) -> Option<(Placeholder, Option<ModuleId>)> {
+-    reference_at(db, file, offset, true)
++    reference_at(db, file, offset, true).or_else(|| constant_field_key(db, file, offset))
+ }
+ 
+ fn reference_at(
+@@ -708,7 +968,7 @@ fn reference_at(
+         .find(|t| t.kind() == SyntaxKind::STRING_LITERAL)?;
+     let sema = hir::Semantics::new(db);
+     let found = match property_use(&token, |r| is_environment(db, &sema, file, r))? {
+-        PropertyUse::Value(list) => list
++        PropertyUse::Value(list) | PropertyUse::Placeholders(list) => list
+             .into_iter()
+             .find(|p| p.key_range.contains_inclusive(offset))?,
+         PropertyUse::Lookup(p) => p.key_range.contains_inclusive(offset).then_some(p)?,
+@@ -736,7 +996,7 @@ pub fn property_references_in_file(
+     key: &str,
+ ) -> Vec<TextRange> {
+     let text = file.text(db);
+-    if !text.contains("Value") && !text.contains("Property") {
++    if !may_use_properties(text) {
+         return Vec::new();
+     }
+     let wanted = canonical(key);
+@@ -751,7 +1011,7 @@ pub fn property_references_in_file(
+     {
+         // 接收者的类型推断放到键匹配之后再做
+         match property_use(&token, |_| true) {
+-            Some(PropertyUse::Value(list)) => {
++            Some(PropertyUse::Value(list) | PropertyUse::Placeholders(list)) => {
+                 out.extend(list.iter().filter(|p| matches(p)).map(|p| p.key_range));
+             }
+             Some(PropertyUse::Lookup(p)) if matches(&p) => {
+diff --git a/evals/scenarios/frameworks/spring_config_uses_everywhere.java b/evals/scenarios/frameworks/spring_config_uses_everywhere.java
+new file mode 100644
+index 0000000..ac0dd70
+--- /dev/null
++++ b/evals/scenarios/frameworks/spring_config_uses_everywhere.java
+@@ -0,0 +1,162 @@
++//? module app core lib:spring
++//? module core lib:spring
++//- /core/src/main/java/core/Keys.java module:core
++package core;
++
++public interface Keys {
++    String NAME = "/*@namelit*/app.name";
++    String CRON = "${/*@cronlit*/app.job.cron}";
++    String PLAIN = "/*@plain*/not.a.key";
++}
++
++//- /app/src/main/java/app/Job.java module:app
++package app;
++
++import org.springframework.scheduling.annotation.Scheduled;
++
++class Job {
++    @Scheduled(cron = "${/*@cron*/app.job.cron}")
++    void run() {}
++
++    @Scheduled(fixedDelayString = "${/*@delay*/app.job.delay:5}")
++    void poll() {}
++}
++
++//- /app/src/main/java/app/Nightly.java module:app
++package app;
++
++import core.Keys;
++import org.springframework.scheduling.annotation.Scheduled;
++
++class Nightly {
++    @Scheduled(cron = /*@cronconst*/Keys.CRON)
++    void run() {}
++}
++
++//- /app/src/main/java/app/Consumer.java module:app
++package app;
++
++import org.springframework.kafka.annotation.*;
++
++class Consumer {
++    @RetryableTopic(attempts = "3", backOff = @BackOff(delayString = "${/*@backoff*/app.topic.delay}"))
++    @KafkaListener(topics = {"fixed", "${/*@topic*/app.topic.name}"})
++    void on(String message) {}
++}
++
++//- /app/src/main/java/app/Reader.java module:app
++package app;
++
++import core.Keys;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
++import org.springframework.core.env.Environment;
++
++@ConditionalOnBooleanProperty(prefix = "app", name = "/*@flag*/enabled")
++class Reader {
++    @Value(/*@concat*/"#{'${" + Keys.NAME + "}'.trim()}")
++    String name;
++
++    String read(Environment env, Other other) {
++        return env.getProperty(/*@envconst*/Keys.NAME) + other.getProperty(Keys.NAME)
++                + env.resolvePlaceholders("${/*@resolve*/app.name}");
++    }
++}
++
++class Other {
++    String getProperty(String key) { return key; }
++}
++
++//- /app/src/main/java/app/MailProperties.java module:app
++package app;
++
++import org.springframework.boot.context.properties.ConfigurationProperties;
++
++@ConfigurationProperties(prefix = "/*@prefix*/app.mail")
++public class MailProperties {
++    private String /*@hostfield*/host;
++    private Pool /*@poolfield*/pool;
++    private static String /*@staticfield*/port;
++
++    public void setHost(String host) { this./*@hostwrite*/host = host; }
++    public void setPool(Pool pool) { this./*@poolwrite*/pool = pool; }
++
++    public record Pool(int /*@maxfield*/maxSize) {}
++}
++
++//- /org/springframework/beans/factory/annotation/Value.java lib:spring
++package org.springframework.beans.factory.annotation;
++public @interface Value { String value(); }
++
++//- /org/springframework/core/env/PropertyResolver.java lib:spring
++package org.springframework.core.env;
++public interface PropertyResolver { String getProperty(String key); String getProperty(String key, String d); <T> T getProperty(String key, Class<T> t); String getRequiredProperty(String key); boolean containsProperty(String key); String resolvePlaceholders(String text); }
++
++//- /org/springframework/core/env/Environment.java lib:spring
++package org.springframework.core.env;
++public interface Environment extends PropertyResolver { }
++
++//- /org/springframework/scheduling/annotation/Scheduled.java lib:spring
++package org.springframework.scheduling.annotation;
++public @interface Scheduled { String cron() default ""; String fixedDelayString() default ""; }
++
++//- /org/springframework/kafka/annotation/KafkaListener.java lib:spring
++package org.springframework.kafka.annotation;
++public @interface KafkaListener { String[] topics() default {}; String groupId() default ""; }
++
++//- /org/springframework/kafka/annotation/BackOff.java lib:spring
++package org.springframework.kafka.annotation;
++public @interface BackOff { String delayString() default ""; }
++
++//- /org/springframework/kafka/annotation/RetryableTopic.java lib:spring
++package org.springframework.kafka.annotation;
++public @interface RetryableTopic { String attempts() default ""; BackOff backOff() default @BackOff; }
++
++//- /org/springframework/boot/context/properties/ConfigurationProperties.java lib:spring
++package org.springframework.boot.context.properties;
++public @interface ConfigurationProperties { String value() default ""; String prefix() default ""; }
++
++//- /org/springframework/boot/autoconfigure/condition/ConditionalOnBooleanProperty.java lib:spring
++package org.springframework.boot.autoconfigure.condition;
++public @interface ConditionalOnBooleanProperty { String[] value() default {}; String prefix() default ""; String[] name() default {}; }
++
++//- /app/src/main/resources/application.yml module:app
++app:
++  /*@name*/name: demo
++  /*@enabled*/enabled: true
++  job:
++    /*@jobcron*/cron: '0 0 * * * *'
++    /*@jobdelay*/delay: 10
++  topic:
++    /*@topicname*/name: orders
++    /*@topicdelay*/delay: 100
++  /*@mail*/mail:
++    /*@host*/host: smtp
++    port: 25
++    /*@pool*/pool:
++      /*@max*/max-size: 5
++
++//- /app/src/main/resources/application-sit.properties module:app
++/*@sithost*/app.mail.host=sit
++
++//? def cron -> jobcron
++//? def jobcron -> cron cronconst
++//? def cronlit -> jobcron
++//? def delay -> jobdelay
++//? def jobdelay -> delay
++//? def backoff -> topicdelay
++//? def topicdelay -> backoff
++//? def topic -> topicname
++//? def topicname -> topic
++//? def flag -> enabled
++//? def enabled -> flag
++//? def name -> concat envconst resolve
++//? def namelit -> name
++//? def plain -> none
++//? def resolve -> name
++//? def prefix -> mail sithost
++//? def host -> hostfield
++//? refs hostfield = hostwrite host sithost
++//? refs poolfield = poolwrite pool
++//? refs maxfield = max
++//? refs staticfield =

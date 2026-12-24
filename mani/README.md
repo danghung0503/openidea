@@ -21,6 +21,7 @@ Máy cần có sẵn JDK và Node.js. **Đừng bấm "Update" trong OpenIDEA**:
 | `@Value` ở module thư viện không tới được `application.yml` của module app | `patches/java-analyzer/visible-resources-dependents.patch` |
 | Ctrl+click key trong `application.yml` không về `@Value` / `getProperty` | `patches/java-analyzer/config-key-goto-value.patch` |
 | Ctrl+click `${key}` trong yml / properties không tới nơi khai báo (cùng file, profile khác, module khác) | `patches/java-analyzer/config-placeholder-goto.patch` |
+| Key yml không quay về `@Scheduled`, `@KafkaListener`… và key qua hằng số; field `@ConfigurationProperties` không tới yml | `patches/java-analyzer/yml-java-uses.patch` |
 | `${key}` trong yml / properties bị tô như chữ thường | commit trên nhánh này (`src/editor/core/cm/placeholders.ts`) |
 
 java-analyzer là repo riêng của nhà phát hành nên giữ ở dạng patch.
