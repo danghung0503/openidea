@@ -1,0 +1,17 @@
+{
+  "name": "openidea-tools",
+  "private": true,
+  "dependencies": {
+    "@angular/language-server": "^22.3.4",
+    "@css-modules-kit/ts-plugin": "^1.4.2",
+    "@styled/typescript-styled-plugin": "^1.1.1",
+    "@stylelint/language-server": "^1.2.0",
+    "@tailwindcss/language-server": "^0.16.0",
+    "@vtsls/language-server": "^0.3.0",
+    "prettier": "^3.10.3",
+    "typescript": "^6.0.3",
+    "typescript-language-server": "^6.1.0",
+    "vscode-langservers-extracted": "^4.10.0",
+    "yaml-language-server": "^2.0.0"
+  }
+}
